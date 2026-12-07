@@ -17,7 +17,10 @@ use crate::{
     EngineCtx, EngineFlags, TxScriptEngine,
     caches::Cache,
     estimate_script_units_upper_bound, get_pq_sig_script_units_upper_bound,
-    opcodes::codes::{Op1, Op3, OpCheckSigPq, OpCheckSigPqVerify, OpData1, OpDup, OpEndIf, OpFalse, OpIf, OpNot, OpTrue},
+    opcodes::codes::{
+        Op1, Op2, Op3, OpAdd, OpCheckSigPq, OpCheckSigPqVerify, OpData1, OpDup, OpEndIf, OpFalse, OpIf, OpNot, OpNumEqual, OpSwap,
+        OpTrue,
+    },
     pay_to_script_hash_script, pay_to_script_hash_signature_script,
     pq_signatures::{compute_pq_sig_cost, error::PqSignatureError, tags::PqSigTag},
     script_builder::ScriptBuilder,
@@ -31,7 +34,11 @@ fn pq_flags() -> EngineFlags {
 }
 
 fn keypair() -> (Vec<u8>, oracle::PrivateKey) {
-    let (pk, sk) = oracle::KG::keygen_from_seed(&[0x0a; oracle::N], &[0x0b; oracle::N], &[0x0c; oracle::N]);
+    keypair_from(0x0a)
+}
+
+fn keypair_from(seed: u8) -> (Vec<u8>, oracle::PrivateKey) {
+    let (pk, sk) = oracle::KG::keygen_from_seed(&[seed; oracle::N], &[seed + 1; oracle::N], &[seed + 2; oracle::N]);
     (pk.into_bytes().to_vec(), sk)
 }
 
@@ -126,6 +133,62 @@ fn test_checksigpq_p2sh() {
     let mut other = spending_tx(1, &entry);
     other.tx.inputs[0].signature_script = pay_to_script_hash_signature_script(redeem_script, sig_push(&sig)).unwrap();
     assert_eq!(execute_input(&other, pq_flags(), ScriptUnits(u64::MAX)), Err(TxScriptError::EvalFalse));
+}
+
+/// A 2-of-3 redeem script composed from OpCheckSigPq. Each check consumes the signature on top of the stack,
+/// OpSwap brings the next signature up, and the results are summed. A key holder who does not sign leaves an
+/// empty push, which yields false without a signature check.
+fn multisig_2_of_3_script(pks: [&[u8]; 3], tag: u8) -> Vec<u8> {
+    let mut builder = ScriptBuilder::new();
+    for (i, pk) in pks.iter().rev().enumerate() {
+        if i > 0 {
+            builder.add_op(OpSwap).unwrap();
+        }
+        builder.add_data(pk).unwrap().add_data(&[tag]).unwrap().add_op(OpCheckSigPq).unwrap();
+        if i > 0 {
+            builder.add_op(OpAdd).unwrap();
+        }
+    }
+    builder.add_op(Op2).unwrap().add_op(OpNumEqual).unwrap();
+    builder.drain()
+}
+
+#[test]
+fn test_checksigpq_multisig_2_of_3() {
+    let keys = [keypair_from(0x10), keypair_from(0x20), keypair_from(0x30)];
+    let redeem_script = multisig_2_of_3_script([&keys[0].0, &keys[1].0, &keys[2].0], TAG as u8);
+    let entry = UtxoEntry::new(100_000, pay_to_script_hash_script(&redeem_script), 0, false, None);
+    let mut tx = spending_tx(0, &entry);
+    let sigs: Vec<Vec<u8>> = keys.iter().map(|(_, sk)| sign_input(&tx, sk)).collect();
+
+    // Signature pushes in key order; the last push is checked against the last key.
+    let spend = |tx: &mut MutableTransaction<Transaction>, slots: [Option<&Vec<u8>>; 3]| {
+        let mut builder = ScriptBuilder::new();
+        for slot in slots {
+            builder.add_data(slot.map_or(&[][..], |sig| sig.as_slice())).unwrap();
+        }
+        tx.tx.inputs[0].signature_script = pay_to_script_hash_signature_script(redeem_script.clone(), builder.drain()).unwrap();
+        execute_input(tx, pq_flags(), ScriptUnits(u64::MAX))
+    };
+
+    // Any two of the three keys spend, and an empty slot is not charged a signature check.
+    for slots in
+        [[Some(&sigs[0]), Some(&sigs[1]), None], [Some(&sigs[0]), None, Some(&sigs[2])], [None, Some(&sigs[1]), Some(&sigs[2])]]
+    {
+        let used = spend(&mut tx, slots).unwrap();
+        assert!(used >= ScriptUnits(2 * TAG.cost().0), "used {used:?}");
+        assert!(used < ScriptUnits(3 * TAG.cost().0), "used {used:?}");
+    }
+
+    // One signature, or a valid signature in the wrong key's slot, does not reach the threshold.
+    assert_eq!(spend(&mut tx, [Some(&sigs[0]), None, None]), Err(TxScriptError::EvalFalse));
+    assert_eq!(spend(&mut tx, [Some(&sigs[0]), Some(&sigs[0]), None]), Err(TxScriptError::EvalFalse));
+
+    // The static estimate charges every OpCheckSigPq in the redeem script, signed or not.
+    let sig_script = tx.tx.inputs[0].signature_script.clone();
+    let estimate =
+        get_pq_sig_script_units_upper_bound::<PopulatedTransaction, SigHashReusedValuesUnsync>(&sig_script, &entry.script_public_key);
+    assert_eq!(estimate, ScriptUnits(3 * TAG.cost().0));
 }
 
 #[test]

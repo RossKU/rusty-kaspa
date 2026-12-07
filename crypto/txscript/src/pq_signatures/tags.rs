@@ -99,40 +99,46 @@ impl PqSigTag {
 
     /// Returns the cost (in script units) of one signature check with this tag.
     ///
-    /// Prices are in multiples of one Schnorr signature operation (1000 grams): the measured mean
-    /// verification time relative to one Schnorr verification (`benches/pq_signatures.rs`), times 1.5,
-    /// rounded up. The margin covers signers that grind for WOTS+ messages with long hash chains,
-    /// which raises chain work above the mean measured with ordinary signatures.
+    /// Prices are in multiples of one Schnorr signature operation at 1000 grams: the measured mean
+    /// verification time relative to one Schnorr verification (`benches/pq_signatures.rs`), times 2,
+    /// rounded up. As for [`ZkTag::cost`](crate::zk_precompiles::tags::ZkTag::cost), they are fixed
+    /// amounts of compute rather than multiples of `mass_per_sig_op`, which prices the secp256k1
+    /// signature operations only.
+    ///
+    /// The margin covers signers who grind the randomizer `R` for messages whose WOTS+ digits are small,
+    /// which makes the verifier walk longer hash chains than the mean an ordinary signature costs.
+    /// For the 128s and 128f sets, `2^40` grinding work reaches about 1.6 times the mean verification
+    /// time and no message reaches more than 1.78 to 1.88 times, so twice the mean bounds both.
     pub fn cost(&self) -> ScriptUnits {
         Gram(1000 * self.schnorr_equivalents()).into()
     }
 
     const fn schnorr_equivalents(&self) -> u64 {
         match self {
-            PqSigTag::SlhDsaSha2_128s => 25,
-            PqSigTag::SlhDsaShake128s => 70,
-            PqSigTag::SlhDsaSha2_128f => 77,
-            PqSigTag::SlhDsaShake128f => 226,
-            PqSigTag::SlhDsaSha2_192s => 37,
-            PqSigTag::SlhDsaShake192s => 105,
-            PqSigTag::SlhDsaSha2_192f => 103,
-            PqSigTag::SlhDsaShake192f => 316,
-            PqSigTag::SlhDsaSha2_256s => 51,
-            PqSigTag::SlhDsaShake256s => 154,
-            PqSigTag::SlhDsaSha2_256f => 106,
-            PqSigTag::SlhDsaShake256f => 312,
-            PqSigTag::SlhDsaSha2_128_24 => 4,
-            PqSigTag::SlhDsaShake128_24 => 9,
-            PqSigTag::SlhDsaSha2_192_24 => 7,
-            PqSigTag::SlhDsaShake192_24 => 17,
-            PqSigTag::SlhDsaSha2_256_24 => 8,
-            PqSigTag::SlhDsaShake256_24 => 20,
+            PqSigTag::SlhDsaSha2_128s => 34,
+            PqSigTag::SlhDsaShake128s => 93,
+            PqSigTag::SlhDsaSha2_128f => 102,
+            PqSigTag::SlhDsaShake128f => 302,
+            PqSigTag::SlhDsaSha2_192s => 49,
+            PqSigTag::SlhDsaShake192s => 140,
+            PqSigTag::SlhDsaSha2_192f => 137,
+            PqSigTag::SlhDsaShake192f => 421,
+            PqSigTag::SlhDsaSha2_256s => 67,
+            PqSigTag::SlhDsaShake256s => 205,
+            PqSigTag::SlhDsaSha2_256f => 141,
+            PqSigTag::SlhDsaShake256f => 416,
+            PqSigTag::SlhDsaSha2_128_24 => 5,
+            PqSigTag::SlhDsaShake128_24 => 12,
+            PqSigTag::SlhDsaSha2_192_24 => 9,
+            PqSigTag::SlhDsaShake192_24 => 23,
+            PqSigTag::SlhDsaSha2_256_24 => 10,
+            PqSigTag::SlhDsaShake256_24 => 27,
         }
     }
 
     /// The highest cost among supported tags, charged by static estimates when the tag is unknown.
     pub fn max_cost() -> ScriptUnits {
-        Gram(1000 * 316).into() // SLH-DSA-SHAKE-192f
+        Gram(1000 * 421).into() // SLH-DSA-SHAKE-192f
     }
 }
 

@@ -8,10 +8,6 @@
 //! set, so verification does not allocate. Public key and signature lengths are checked before any
 //! slicing; every other length is a function of the (constant) parameter set.
 
-// Arithmetic below is on parameter-set constants and on indices bounded by them
-// (tree heights <= 64, chain lengths <= 7, FORS indices < k * 2^a < 2^32).
-#![allow(clippy::arithmetic_side_effects)]
-
 use sha2::digest::{ExtendableOutput, FixedOutput, Update, XofReader};
 use sha2::{Sha256, Sha512};
 use sha3::Shake256;

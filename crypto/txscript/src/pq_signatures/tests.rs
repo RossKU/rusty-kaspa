@@ -16,7 +16,9 @@ use kaspa_txscript_errors::TxScriptError;
 use crate::{
     EngineCtx, EngineFlags, TxScriptEngine,
     caches::Cache,
-    estimate_script_units_upper_bound, get_pq_sig_script_units_upper_bound,
+    covenants::CovenantsContext,
+    estimate_script_units_upper_bound, estimate_script_units_upper_bound_with_flags, get_pq_sig_script_units_upper_bound,
+    get_sig_op_count, get_sig_op_count_with_flags,
     opcodes::codes::{
         Op1, Op2, Op3, OpAdd, OpCheckSigPq, OpCheckSigPqVerify, OpData1, OpDup, OpEndIf, OpFalse, OpIf, OpNot, OpNumEqual, OpSwap,
         OpTrue,
@@ -328,11 +330,62 @@ fn test_pq_sig_script_units_upper_bound() {
     let spk = ScriptPublicKey::new(0, vec![OpData1, 0x7f, OpCheckSigPq].into());
     assert_eq!(estimate(&spk, &[]), PqSigTag::max_cost());
 
-    // P2SH redeem scripts are scanned, and the total estimate includes the signature checks.
+    // P2SH redeem scripts are scanned, and the flag-aware total estimate includes the signature checks.
     let redeem_script = checksig_script(&pk, TAG as u8, true);
     let spk = pay_to_script_hash_script(&redeem_script);
     let sig_script = pay_to_script_hash_signature_script(redeem_script, vec![]).unwrap();
     assert_eq!(estimate(&spk, &sig_script), TAG.cost());
-    let total = estimate_script_units_upper_bound::<PopulatedTransaction, SigHashReusedValuesUnsync>(&sig_script, &spk, 100_000);
-    assert!(total >= TAG.cost());
+    let flags = EngineFlags { sigop_script_units: ScriptUnits(100_000), pq_signatures_enabled: true };
+    let base = estimate_script_units_upper_bound::<PopulatedTransaction, SigHashReusedValuesUnsync>(&sig_script, &spk, 100_000);
+    let total =
+        estimate_script_units_upper_bound_with_flags::<PopulatedTransaction, SigHashReusedValuesUnsync>(&sig_script, &spk, flags);
+    assert_eq!(total, base.saturating_add(TAG.cost()));
+}
+
+#[test]
+fn test_script_units_estimate_without_pq_signatures_is_unchanged() {
+    let (pk, _) = keypair();
+    // The opcode bytes 0xdb..=0xde, as opcodes, after a tag, after a key count and a tag, and as data.
+    let pq_opcodes = [0xdb, 0xdc, 0xdd, 0xde];
+    let flags = EngineFlags { sigop_script_units: ScriptUnits(100_000), pq_signatures_enabled: false };
+
+    let mut scripts = vec![pq_opcodes.to_vec(), checksig_script(&pk, TAG as u8, false)];
+    let mut multisig = ScriptBuilder::new();
+    multisig.add_op(Op1).unwrap().add_data(&pk).unwrap().add_data(&pk).unwrap().add_op(Op2).unwrap().add_data(&[TAG as u8]).unwrap();
+    scripts.push(multisig.add_op(0xdd).unwrap().drain());
+    scripts.push(ScriptBuilder::new().add_data(&pq_opcodes).unwrap().add_op(0xdb).unwrap().drain());
+
+    for script in scripts {
+        let plain = ScriptPublicKey::new(0, script.clone().into());
+        let p2sh = pay_to_script_hash_script(&script);
+        let p2sh_sig_script = pay_to_script_hash_signature_script(script, vec![]).unwrap();
+        for (spk, sig_script) in [(&plain, &[][..]), (&p2sh, &p2sh_sig_script[..])] {
+            // None of these scripts has other signature operations, so the upstream estimate is the script length heuristic.
+            let upstream = ScriptUnits((sig_script.len() + spk.script().len()) as u64 * 100);
+            let estimate =
+                estimate_script_units_upper_bound::<PopulatedTransaction, SigHashReusedValuesUnsync>(sig_script, spk, 100_000);
+            let with_flags = estimate_script_units_upper_bound_with_flags::<PopulatedTransaction, SigHashReusedValuesUnsync>(
+                sig_script, spk, flags,
+            );
+            assert_eq!(estimate, upstream);
+            assert_eq!(with_flags, upstream);
+        }
+    }
+}
+
+#[test]
+fn test_get_sig_op_count_with_pq_signatures() {
+    // An empty signature makes OpCheckSigPq push false without a check; no signature operation is counted.
+    let (pk, _) = keypair();
+    let spk = ScriptPublicKey::new(0, [checksig_script(&pk, TAG as u8, false), vec![OpNot]].concat().into());
+    let mut tx = spending_tx(0, &UtxoEntry::new(100_000, spk, 0, false, None));
+    tx.tx.inputs[0].signature_script = vec![OpFalse];
+    let tx = tx.as_verifiable();
+    let covenants_ctx = CovenantsContext::default();
+
+    assert_eq!(
+        get_sig_op_count(&tx, 0, &covenants_ctx, None),
+        Err(TxScriptError::InvalidOpcode("Opcode<0xdb>{ data:[] }".to_string()))
+    );
+    assert_eq!(get_sig_op_count_with_flags(&tx, 0, &covenants_ctx, None, pq_flags()), Ok(0));
 }

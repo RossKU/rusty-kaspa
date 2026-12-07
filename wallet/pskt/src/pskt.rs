@@ -14,7 +14,7 @@ pub use crate::global::{Global, GlobalBuilder};
 pub use crate::input::{Input, InputBuilder};
 pub use crate::output::{Output, OutputBuilder};
 pub use crate::role::{Combiner, Constructor, Creator, Extractor, Finalizer, Signer, Updater};
-use kaspa_consensus_core::config::params::Params;
+use kaspa_consensus_core::config::params::{ForkActivation, Params};
 use kaspa_consensus_core::constants::TX_VERSION_TOCCATA;
 use kaspa_consensus_core::mass::{Gram, MassCalculator, NonContextualMasses};
 use kaspa_consensus_core::{
@@ -491,7 +491,12 @@ impl PSKT<Extractor> {
             let covenants_ctx = CovenantsContext::from_tx(&tx)
                 .map_err(|err| ExtractError::TxScriptError(kaspa_txscript_errors::TxScriptError::from(err)))?;
             let ctx = EngineCtx::new(&cache).with_reused(&reused_values).with_covenants_ctx(&covenants_ctx);
-            let flags = EngineFlags { sigop_script_units: Gram(params.mass_per_sig_op).into(), ..Default::default() };
+            // There is no DAA score here, so the post-quantum signature opcodes are executed whenever the
+            // network schedules them, like the ungated OpZkPrecompile; consensus enforces the activation score.
+            let flags = EngineFlags {
+                sigop_script_units: Gram(params.mass_per_sig_op).into(),
+                pq_signatures_enabled: params.pq_signatures_activation != ForkActivation::never(),
+            };
 
             tx.populated_inputs().enumerate().try_for_each(|(idx, (input, entry))| {
                 // Bound execution by the input's committed script units, matching consensus validation.

@@ -216,11 +216,28 @@ pub fn script_to_str(script: &[u8]) -> Result<String, TxScriptError> {
 /// # Returns
 /// * `Ok(u8)` - The exact number of signature operations executed
 /// * `Err(TxScriptError)` - If script execution fails or input index is invalid
+///
+/// The script runs with the default [`EngineFlags`], so the post-quantum signature opcodes are
+/// unassigned; use [`get_sig_op_count_with_flags`] to count scripts that use them.
 pub fn get_sig_op_count<T: VerifiableTransaction>(
     tx: &T,
     input_idx: usize,
     covenants_ctx: &CovenantsContext,
     seq_commit_accessor: Option<&dyn SeqCommitAccessor>,
+) -> Result<u16, TxScriptError> {
+    get_sig_op_count_with_flags(tx, input_idx, covenants_ctx, seq_commit_accessor, Default::default())
+}
+
+/// Like [`get_sig_op_count`], executing the script with the given `flags`.
+///
+/// Post-quantum signature checks, like `OpZkPrecompile`, are priced in script units by their tag and
+/// are not counted as signature operations.
+pub fn get_sig_op_count_with_flags<T: VerifiableTransaction>(
+    tx: &T,
+    input_idx: usize,
+    covenants_ctx: &CovenantsContext,
+    seq_commit_accessor: Option<&dyn SeqCommitAccessor>,
+    flags: EngineFlags,
 ) -> Result<u16, TxScriptError> {
     let sig_cache = Cache::new(0);
     let reused_values = SigHashReusedValuesUnsync::new();
@@ -234,7 +251,7 @@ pub fn get_sig_op_count<T: VerifiableTransaction>(
         input_idx,
         tx.utxo(input_idx).ok_or_else(|| TxScriptError::InvalidInputIndex(input_idx as i32, tx.inputs().len()))?,
         ctx,
-        Default::default(),
+        flags,
     );
     vm.execute()?;
     Ok(vm.used_sig_ops())
@@ -341,11 +358,24 @@ pub fn estimate_script_units_upper_bound<T: VerifiableTransaction, Reused: SigHa
     let sig_op_units = ScriptUnits(sig_op_upper_bound.saturating_mul(sigop_script_units));
     let total_script_len = (signature_script.len() + prev_script_public_key.script().len()) as u64;
     let zk_units = get_zk_script_units_upper_bound::<T, Reused>(signature_script, prev_script_public_key);
-    let pq_sig_units = get_pq_sig_script_units_upper_bound::<T, Reused>(signature_script, prev_script_public_key);
 
     sig_op_units.saturating_add((total_script_len * 100).into()) // Multiplying by 100 is a heuristic to estimate how costly the script is going to be.
     .saturating_add(zk_units)
-    .saturating_add(pq_sig_units)
+}
+
+/// Like [`estimate_script_units_upper_bound`], with the signature operation price taken from `flags`,
+/// and additionally counting the post-quantum signature opcodes when `flags.pq_signatures_enabled`.
+/// While they are disabled, their opcode bytes are unassigned opcodes and add nothing.
+pub fn estimate_script_units_upper_bound_with_flags<T: VerifiableTransaction, Reused: SigHashReusedValues>(
+    signature_script: &[u8],
+    prev_script_public_key: &ScriptPublicKey,
+    flags: EngineFlags,
+) -> ScriptUnits {
+    let units = estimate_script_units_upper_bound::<T, Reused>(signature_script, prev_script_public_key, flags.sigop_script_units.0);
+    if !flags.pq_signatures_enabled {
+        return units;
+    }
+    units.saturating_add(get_pq_sig_script_units_upper_bound::<T, Reused>(signature_script, prev_script_public_key))
 }
 
 pub fn get_zk_script_units_upper_bound<T: VerifiableTransaction, Reused: SigHashReusedValues>(

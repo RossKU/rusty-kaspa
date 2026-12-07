@@ -7,6 +7,7 @@ mod data_stack;
 pub mod error;
 pub mod hex;
 pub mod opcodes;
+pub mod pq_signatures;
 pub mod result;
 pub mod script_builder;
 pub mod script_class;
@@ -40,6 +41,7 @@ use crate::caches::Cache;
 use crate::covenants::CovenantsContext;
 use crate::data_stack::{Stack, StackEntry};
 use crate::opcodes::{OpCodeImplementation, deserialize_next_opcode};
+use crate::pq_signatures::{compute_pq_sig_cost, tags::PqSigTag, verify_pq_signature};
 use crate::zk_precompiles::compute_zk_cost;
 use crate::zk_precompiles::tags::ZkTag;
 use itertools::Itertools;
@@ -121,11 +123,14 @@ enum ScriptSource<'a, T: VerifiableTransaction> {
 #[derive(Copy, Clone)]
 pub struct EngineFlags {
     pub sigop_script_units: ScriptUnits,
+    /// Enables `OpCheckSigPq` and `OpCheckSigPqVerify`. When disabled, their opcode bytes behave as
+    /// unassigned opcodes.
+    pub pq_signatures_enabled: bool,
 }
 
 impl Default for EngineFlags {
     fn default() -> Self {
-        Self { sigop_script_units: Gram(1000).into() }
+        Self { sigop_script_units: Gram(1000).into(), pq_signatures_enabled: false }
     }
 }
 
@@ -148,6 +153,7 @@ pub struct TxScriptEngine<'a, T: VerifiableTransaction, Reused: SigHashReusedVal
     cond_stack: Vec<OpCond>, // Following if stacks, and whether it is running
 
     num_ops: i32,
+    flags: EngineFlags,
     runtime_resource_meter: RuntimeResourceMeter,
     opcode_execution_log_buffer: Option<&'a mut dyn Write>,
 }
@@ -335,9 +341,11 @@ pub fn estimate_script_units_upper_bound<T: VerifiableTransaction, Reused: SigHa
     let sig_op_units = ScriptUnits(sig_op_upper_bound.saturating_mul(sigop_script_units));
     let total_script_len = (signature_script.len() + prev_script_public_key.script().len()) as u64;
     let zk_units = get_zk_script_units_upper_bound::<T, Reused>(signature_script, prev_script_public_key);
+    let pq_sig_units = get_pq_sig_script_units_upper_bound::<T, Reused>(signature_script, prev_script_public_key);
 
     sig_op_units.saturating_add((total_script_len * 100).into()) // Multiplying by 100 is a heuristic to estimate how costly the script is going to be.
     .saturating_add(zk_units)
+    .saturating_add(pq_sig_units)
 }
 
 pub fn get_zk_script_units_upper_bound<T: VerifiableTransaction, Reused: SigHashReusedValues>(
@@ -387,6 +395,62 @@ fn get_zk_script_units_upper_bound_by_opcodes<T: VerifiableTransaction, Reused: 
     }
 
     zk_units
+}
+
+/// Calculates an upper bound of the script units consumed by `OpCheckSigPq` and `OpCheckSigPqVerify`
+/// in a script without executing it.
+///
+/// The tag is read from the opcode directly preceding each signature check when it is a data push or a
+/// small-integer opcode; otherwise the highest cost among supported tags is assumed.
+pub fn get_pq_sig_script_units_upper_bound<T: VerifiableTransaction, Reused: SigHashReusedValues>(
+    signature_script: &[u8],
+    prev_script_public_key: &ScriptPublicKey,
+) -> ScriptUnits {
+    let is_p2sh = ScriptClass::is_pay_to_script_hash(prev_script_public_key.script());
+    let script_pub_key_ops = parse_script::<T, Reused>(prev_script_public_key.script()).collect_vec();
+    if !is_p2sh {
+        return get_pq_sig_script_units_upper_bound_by_opcodes(&script_pub_key_ops);
+    }
+
+    // For P2SH scripts, the signature script must be non-empty;
+    // otherwise there is no redeem script candidate and the conservative upper bound is zero.
+    let signature_script_ops = parse_script::<T, Reused>(signature_script).collect_vec();
+    if signature_script_ops.is_empty() || signature_script_ops.iter().any(|op| op.is_err()) {
+        return ScriptUnits(0);
+    }
+
+    let p2sh_script = signature_script_ops.last().expect("checked if empty above").as_ref().expect("checked if err above").get_data();
+    let p2sh_ops = parse_script::<T, Reused>(p2sh_script).collect_vec();
+
+    get_pq_sig_script_units_upper_bound_by_opcodes(&p2sh_ops)
+}
+
+fn get_pq_sig_script_units_upper_bound_by_opcodes<T: VerifiableTransaction, Reused: SigHashReusedValues>(
+    opcodes: &[Result<DynOpcodeImplementation<T, Reused>, TxScriptError>],
+) -> ScriptUnits {
+    let mut units = ScriptUnits(0);
+
+    for (i, op) in opcodes.iter().enumerate() {
+        match op {
+            Ok(op) => {
+                if op.value() == codes::OpCheckSigPq || op.value() == codes::OpCheckSigPqVerify {
+                    let cost = match i.checked_sub(1).map(|prev| opcodes[prev].as_ref().expect("checked above")) {
+                        Some(prev) if (codes::OpTrue..=codes::Op16).contains(&prev.value()) => {
+                            compute_pq_sig_cost(prev.value() - codes::OpTrue + 1)
+                        }
+                        Some(prev) if prev.is_push_opcode() => {
+                            prev.get_data().first().copied().map_or_else(PqSigTag::max_cost, compute_pq_sig_cost)
+                        }
+                        _ => PqSigTag::max_cost(),
+                    };
+                    units = units.saturating_add(cost);
+                }
+            }
+            Err(_) => return units, // If there's an error in parsing an opcode, the script won't consume any more cost from this point.
+        }
+    }
+
+    units
 }
 
 fn get_sig_op_count_by_opcodes<T: VerifiableTransaction, Reused: SigHashReusedValues>(
@@ -462,6 +526,7 @@ impl<'a, T: VerifiableTransaction, Reused: SigHashReusedValues> TxScriptEngine<'
             ctx,
             cond_stack: vec![],
             num_ops: 0,
+            flags,
             runtime_resource_meter,
             opcode_execution_log_buffer: None,
         }
@@ -545,6 +610,7 @@ impl<'a, T: VerifiableTransaction, Reused: SigHashReusedValues> TxScriptEngine<'
             ctx,
             cond_stack: Default::default(),
             num_ops: 0,
+            flags,
             runtime_resource_meter,
             opcode_execution_log_buffer: None,
         }
@@ -574,6 +640,7 @@ impl<'a, T: VerifiableTransaction, Reused: SigHashReusedValues> TxScriptEngine<'
             ctx: EngineCtx::new(sig_cache).with_reused(reused_values),
             cond_stack: Default::default(),
             num_ops: 0,
+            flags,
             runtime_resource_meter,
             opcode_execution_log_buffer: None,
         }
@@ -891,6 +958,18 @@ impl<'a, T: VerifiableTransaction, Reused: SigHashReusedValues> TxScriptEngine<'
         }
     }
 
+    /// Checks a post-quantum signature over the same transaction signature hash `OpCheckSig` signs.
+    fn check_pq_signature(&mut self, tag: PqSigTag, hash_type: SigHashType, key: &[u8], sig: &[u8]) -> Result<bool, TxScriptError> {
+        match self.script_source {
+            ScriptSource::TxInput { tx, idx, .. } => {
+                self.consume_script_units(tag.cost())?;
+                let msg_hash = calc_schnorr_signature_hash(tx, idx, hash_type, self.reused_values);
+                verify_pq_signature(tag, key, sig, &msg_hash.as_bytes())
+            }
+            _ => Err(TxScriptError::NotATransactionInput),
+        }
+    }
+
     fn check_ecdsa_signature(&mut self, hash_type: SigHashType, key: &[u8], sig: &[u8]) -> Result<bool, TxScriptError> {
         match self.script_source {
             ScriptSource::TxInput { tx, idx, .. } => self.check_ecdsa_signature_with_msg_hash(key, sig, |reused_values| {
@@ -1140,7 +1219,7 @@ mod tests {
     fn test_used_script_units_can_drive_compute_budget_selection() {
         let sig_cache = Cache::new(10_000);
         let reused_values = SigHashReusedValuesUnsync::new();
-        let flags = EngineFlags { sigop_script_units: 0.into() };
+        let flags = EngineFlags { sigop_script_units: 0.into(), ..Default::default() };
         let script = ScriptBuilder::with_flags(flags)
             .add_data(&vec![42u8; SCRIPT_UNITS_PER_COMPUTE_BUDGET_UNIT as usize])
             .unwrap()
@@ -1297,7 +1376,7 @@ mod tests {
                 0,
                 &utxo_entry,
                 EngineCtx::new(&sig_cache).with_reused(&reused_values),
-                EngineFlags { sigop_script_units: 0.into() },
+                EngineFlags { sigop_script_units: 0.into(), ..Default::default() },
             );
 
             assert_eq!(vm.execute(), Ok(()), "execution failed for SPK_LEN={expected_script_len}");
@@ -1417,7 +1496,7 @@ mod tests {
             0,
             verifiable_tx.utxo(0).unwrap(),
             EngineCtx::new(&sig_cache).with_reused(&reused_values),
-            EngineFlags { sigop_script_units },
+            EngineFlags { sigop_script_units, ..Default::default() },
             budget_allows_one_sigop_only,
         );
         assert_match!(
@@ -1432,7 +1511,7 @@ mod tests {
             0,
             verifiable_tx.utxo(0).unwrap(),
             EngineCtx::new(&sig_cache).with_reused(&reused_values),
-            EngineFlags { sigop_script_units },
+            EngineFlags { sigop_script_units, ..Default::default() },
             (budget_allows_one_sigop_only.0 * 2).into(),
         );
         assert_eq!(vm_with_doubled_budget.execute(), Ok(()), "expected tx to pass when budget is doubled");
@@ -1819,7 +1898,7 @@ mod tests {
             expected_sig_ops: u64,
         }
 
-        let flags = EngineFlags { sigop_script_units: 0.into() };
+        let flags = EngineFlags { sigop_script_units: 0.into(), ..Default::default() };
         // OpPushData1 declares a two-byte payload, but only one payload byte follows the length byte.
         let malformed_push = [OpPushData1, 2, 1];
 
@@ -2225,7 +2304,7 @@ mod tests {
             0,
             &utxo_entry,
             EngineCtx::new(&sig_cache).with_reused(&reused_values),
-            EngineFlags { sigop_script_units: 0.into() },
+            EngineFlags { sigop_script_units: 0.into(), ..Default::default() },
         )
         .execute();
         assert_eq!(result, Ok(()));
@@ -2243,7 +2322,7 @@ mod tests {
         let signature = keypair.sign_schnorr(valid_msg);
         let sig_cache = Cache::new(10_000);
         let reused_values = SigHashReusedValuesUnsync::new();
-        let flags = EngineFlags { sigop_script_units: 0.into() };
+        let flags = EngineFlags { sigop_script_units: 0.into(), ..Default::default() };
         let mut vm = TxScriptEngine::<VerifiableTransactionMock, SigHashReusedValuesUnsync>::from_script(
             &[],
             &reused_values,
@@ -2266,7 +2345,7 @@ mod tests {
         let signature = keypair.sign_schnorr(valid_msg);
         let sig_cache = Cache::new(10_000);
         let reused_values = SigHashReusedValuesUnsync::new();
-        let flags = EngineFlags { sigop_script_units: 0.into() };
+        let flags = EngineFlags { sigop_script_units: 0.into(), ..Default::default() };
         let mut vm = TxScriptEngine::<VerifiableTransactionMock, SigHashReusedValuesUnsync>::from_script(
             &[],
             &reused_values,
@@ -2337,7 +2416,7 @@ mod tests {
             0,
             &utxo_entry,
             EngineCtx::new(&sig_cache).with_reused(&reused_values),
-            EngineFlags { sigop_script_units: 0.into() },
+            EngineFlags { sigop_script_units: 0.into(), ..Default::default() },
         )
         .execute();
         assert_eq!(result, Ok(()));
@@ -2355,7 +2434,7 @@ mod tests {
         let signature = keypair.secret_key().sign_ecdsa(valid_msg).serialize_compact();
         let sig_cache = Cache::new(10_000);
         let reused_values = SigHashReusedValuesUnsync::new();
-        let flags = EngineFlags { sigop_script_units: 0.into() };
+        let flags = EngineFlags { sigop_script_units: 0.into(), ..Default::default() };
         let mut vm = TxScriptEngine::<VerifiableTransactionMock, SigHashReusedValuesUnsync>::from_script(
             &[],
             &reused_values,
@@ -2378,7 +2457,7 @@ mod tests {
         let signature = keypair.secret_key().sign_ecdsa(valid_msg).serialize_compact();
         let sig_cache = Cache::new(10_000);
         let reused_values = SigHashReusedValuesUnsync::new();
-        let flags = EngineFlags { sigop_script_units: 0.into() };
+        let flags = EngineFlags { sigop_script_units: 0.into(), ..Default::default() };
         let mut vm = TxScriptEngine::<VerifiableTransactionMock, SigHashReusedValuesUnsync>::from_script(
             &[],
             &reused_values,

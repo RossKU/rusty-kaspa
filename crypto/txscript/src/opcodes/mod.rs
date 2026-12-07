@@ -1,6 +1,7 @@
 #[macro_use]
 mod macros;
 use crate::MAX_SCRIPT_ELEMENT_SIZE;
+use crate::pq_signatures::parse_tag as parse_pq_tag;
 use crate::zk_precompiles::{parse_tag, verify_zk};
 use crate::{
     LOCK_TIME_THRESHOLD, MAX_TX_IN_SEQUENCE_NUM, NO_COST_OPCODE, SEQUENCE_LOCK_TIME_DISABLED, SEQUENCE_LOCK_TIME_MASK, ScriptSource,
@@ -1474,8 +1475,38 @@ opcode_list! {
 
     }
 
-    opcode OpUnknown219<0xdb, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
-    opcode OpUnknown220<0xdc, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
+    // Post-quantum signature opcodes. Stack: <sig> <pubkey> <tag>, with the tag on top selecting the
+    // scheme (see `pq_signatures::tags::PqSigTag`). The signature carries a trailing sighash type byte
+    // and signs the same transaction signature hash as OpCheckSig.
+    opcode OpCheckSigPq<0xdb, 1>(self, vm) {
+        if !vm.flags.pq_signatures_enabled {
+            return Err(TxScriptError::InvalidOpcode(format!("{self:?}")));
+        }
+        let tag = parse_pq_tag(&mut vm.dstack)?;
+        let [mut sig, key] = vm.dstack.pop_raw()?;
+        // Hash type
+        match sig.pop() {
+            Some(typ) => {
+                let hash_type = SigHashType::from_u8(typ).map_err(|_| TxScriptError::InvalidSigHashType(typ))?;
+                let valid = vm.check_pq_signature(tag, hash_type, key.as_slice(), sig.as_slice())?;
+                vm.dstack.push_item(valid)
+            }
+            None => vm.dstack.push_item(false),
+        }
+    }
+
+    opcode OpCheckSigPqVerify<0xdc, 1>(self, vm) {
+        if !vm.flags.pq_signatures_enabled {
+            return Err(TxScriptError::InvalidOpcode(format!("{self:?}")));
+        }
+        OpCheckSigPq{data: self.data.clone()}.execute(vm)?;
+        let [valid]: [bool; 1] = vm.dstack.pop_items()?;
+        match valid {
+            true => Ok(()),
+            false => Err(TxScriptError::VerifyError)
+        }
+    }
+
     opcode OpUnknown221<0xdd, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpUnknown222<0xde, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpUnknown223<0xdf, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
@@ -1647,8 +1678,6 @@ mod test {
     fn test_opcode_invalid() {
         let tests: Vec<Box<dyn OpCodeImplementation<PopulatedTransaction, SigHashReusedValuesUnsync>>> = vec![
             opcodes::OpUnknown202::empty().expect("Should accept empty"),
-            opcodes::OpUnknown219::empty().expect("Should accept empty"),
-            opcodes::OpUnknown220::empty().expect("Should accept empty"),
             opcodes::OpUnknown221::empty().expect("Should accept empty"),
             opcodes::OpUnknown222::empty().expect("Should accept empty"),
             opcodes::OpUnknown223::empty().expect("Should accept empty"),

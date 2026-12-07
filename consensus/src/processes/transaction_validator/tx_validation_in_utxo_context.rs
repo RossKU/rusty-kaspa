@@ -164,11 +164,14 @@ impl TransactionValidator {
         &self,
         tx: &(impl VerifiableTransaction + Sync),
         covenants_ctx: CovenantsContext,
-        _block_daa_score: u64,
+        block_daa_score: u64,
         seq_commit_accessor: Option<&dyn SeqCommitAccessor>,
     ) -> TxResult<()> {
         let ctx = EngineCtx::new(&self.sig_cache).with_covenants_ctx(&covenants_ctx).with_seq_commit_accessor_opt(seq_commit_accessor);
-        let flags: EngineFlags = EngineFlags { sigop_script_units: Gram(self.mass_per_sig_op).into() };
+        let flags: EngineFlags = EngineFlags {
+            sigop_script_units: Gram(self.mass_per_sig_op).into(),
+            pq_signatures_enabled: self.pq_signatures_activation.is_active(block_daa_score),
+        };
 
         check_scripts(tx, ctx, flags)
     }
@@ -346,6 +349,7 @@ mod tests {
             Default::default(),
             MassCalculator::new(0, 0, 0),
             params.mass_per_sig_op,
+            params.pq_signatures_activation,
         );
 
         let schnorr_key = secp256k1::Keypair::from_seckey_slice(secp256k1::SECP256K1, &[7u8; 32]).unwrap();
@@ -480,7 +484,11 @@ mod tests {
         );
 
         assert_eq!(
-            check_scripts(&verifiable_tx, EngineCtx::new(&sig_cache), EngineFlags { sigop_script_units: 5_000.into() }),
+            check_scripts(
+                &verifiable_tx,
+                EngineCtx::new(&sig_cache),
+                EngineFlags { sigop_script_units: 5_000.into(), ..Default::default() }
+            ),
             Ok(())
         );
     }
@@ -1120,5 +1128,51 @@ mod tests {
         let signed_tx = sign(MutableTransaction::with_entries(unsigned_tx, entries), schnorr_key);
         let populated_tx = signed_tx.as_verifiable();
         assert_eq!(tv.check_scripts(&populated_tx, Default::default(), Default::default(), None), Ok(()));
+    }
+
+    #[test]
+    fn check_scripts_pq_signature_opcodes_follow_activation() {
+        use kaspa_consensus_core::config::params::ForkActivation;
+        use kaspa_txscript::opcodes::codes::{Op1, OpCheckSigPq, OpFalse, OpNot};
+
+        let mut params = MAINNET_PARAMS.clone();
+        assert_eq!(params.pq_signatures_activation, ForkActivation::never());
+        params.pq_signatures_activation = ForkActivation::new(100);
+        let tv = TransactionValidator::new(
+            params.max_tx_inputs,
+            params.max_tx_outputs,
+            params.max_signature_script_len,
+            params.max_script_public_key_len,
+            params.coinbase_payload_script_public_key_max_len,
+            params.coinbase_maturity(),
+            params.ghostdag_k,
+            Default::default(),
+            MassCalculator::new(0, 0, 0),
+            params.mass_per_sig_op,
+            params.pq_signatures_activation,
+        );
+
+        // An empty signature makes OpCheckSigPq push false without verifying, so OpNot leaves true.
+        let script_pub_key = ScriptBuilder::new()
+            .add_data(&[0x42; 32])
+            .unwrap()
+            .add_op(Op1)
+            .unwrap()
+            .add_op(OpCheckSigPq)
+            .unwrap()
+            .add_op(OpNot)
+            .unwrap()
+            .drain();
+        let entry = UtxoEntry::new(1_000, ScriptPublicKey::new(0, ScriptVec::from_slice(&script_pub_key)), 0, false, None);
+        let input =
+            TransactionInput::new_with_compute_budget(TransactionOutpoint::new(TransactionId::default(), 0), vec![OpFalse], 0, 0);
+        let tx = Transaction::new(1, vec![input], vec![], 0, Default::default(), 0, vec![]);
+        let populated_tx = PopulatedTransaction::new(&tx, vec![entry]);
+
+        assert_eq!(
+            tv.check_scripts(&populated_tx, Default::default(), 99, None),
+            Err(TxRuleError::SignatureInvalid(TxScriptError::InvalidOpcode("Opcode<0xdb>{ data:[] }".to_string())))
+        );
+        assert_eq!(tv.check_scripts(&populated_tx, Default::default(), 100, None), Ok(()));
     }
 }

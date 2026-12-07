@@ -143,6 +143,7 @@ impl ConsensusServices {
             tx_script_cache_counters,
             mass_calculator.clone(),
             params.mass_per_sig_op,
+            params.pq_signatures_activation,
         );
 
         let pruning_point_manager = PruningPointManager::new(

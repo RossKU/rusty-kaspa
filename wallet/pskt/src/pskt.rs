@@ -491,7 +491,7 @@ impl PSKT<Extractor> {
             let covenants_ctx = CovenantsContext::from_tx(&tx)
                 .map_err(|err| ExtractError::TxScriptError(kaspa_txscript_errors::TxScriptError::from(err)))?;
             let ctx = EngineCtx::new(&cache).with_reused(&reused_values).with_covenants_ctx(&covenants_ctx);
-            let flags = EngineFlags { sigop_script_units: Gram(params.mass_per_sig_op).into() };
+            let flags = EngineFlags { sigop_script_units: Gram(params.mass_per_sig_op).into(), ..Default::default() };
 
             tx.populated_inputs().enumerate().try_for_each(|(idx, (input, entry))| {
                 // Bound execution by the input's committed script units, matching consensus validation.

@@ -9,7 +9,7 @@ use kaspa_txscript::{
     caches::{Cache, TxScriptCacheCounters},
 };
 
-use kaspa_consensus_core::{KType, mass::MassCalculator};
+use kaspa_consensus_core::{KType, config::params::ForkActivation, mass::MassCalculator};
 
 #[derive(Clone)]
 pub struct TransactionValidator {
@@ -22,6 +22,7 @@ pub struct TransactionValidator {
     ghostdag_k: KType,
     sig_cache: Cache<SigCacheKey, bool>,
     mass_per_sig_op: u64,
+    pq_signatures_activation: ForkActivation,
 
     pub(crate) mass_calculator: MassCalculator,
 }
@@ -39,6 +40,7 @@ impl TransactionValidator {
         counters: Arc<TxScriptCacheCounters>,
         mass_calculator: MassCalculator,
         mass_per_sig_op: u64,
+        pq_signatures_activation: ForkActivation,
     ) -> Self {
         Self {
             max_tx_inputs,
@@ -51,6 +53,7 @@ impl TransactionValidator {
             sig_cache: Cache::with_counters(10_000, counters),
             mass_calculator,
             mass_per_sig_op,
+            pq_signatures_activation,
         }
     }
 
@@ -75,6 +78,7 @@ impl TransactionValidator {
             sig_cache: Cache::with_counters(10_000, counters),
             mass_calculator: MassCalculator::new(0, 0, 0),
             mass_per_sig_op: 0,
+            pq_signatures_activation: ForkActivation::never(),
         }
     }
 }

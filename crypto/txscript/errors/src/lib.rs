@@ -86,6 +86,8 @@ pub enum TxScriptError {
     ExceededCommittedScriptUnits { used: u64, limit: u64 },
     #[error("ZK Integrity: {0}")]
     ZkIntegrity(String),
+    #[error("PQ signature: {0}")]
+    PqSignature(String),
     #[error("substring [{0}:{1}] is out of bounds for string of length {2}")]
     OutOfBoundsSubstring(usize, usize, usize),
     #[error("{0} cannot be used as an array index")]

@@ -109,7 +109,7 @@ type RoundTxBuilder = fn(u32, usize) -> (Transaction, Vec<UtxoEntry>);
 type ResultCheck = fn(Result<(), TxScriptError>) -> Result<(), String>;
 
 fn pricing_flags() -> EngineFlags {
-    EngineFlags { sigop_script_units: Gram(1000).into() }
+    EngineFlags { sigop_script_units: Gram(1000).into(), ..Default::default() }
 }
 
 fn new_script_builder() -> ScriptBuilder {

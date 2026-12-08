@@ -86,7 +86,7 @@ pub fn multisig_redeem_script_pq(
     let mut builder = ScriptBuilder::new();
     builder.add_i64(required as i64)?;
 
-    let pub_key_len = tag.params().public_key_len();
+    let pub_key_len = tag.public_key_len();
     let mut count = 0i64;
     for pub_key in pub_keys {
         let pub_key = pub_key.as_ref();

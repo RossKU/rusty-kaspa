@@ -1488,7 +1488,7 @@ opcode_list! {
         match sig.pop() {
             Some(typ) => {
                 let hash_type = SigHashType::from_u8(typ).map_err(|_| TxScriptError::InvalidSigHashType(typ))?;
-                let valid = vm.check_pq_signature(tag, hash_type, key.as_slice(), sig.as_slice())?;
+                let valid = vm.check_pq_signature(tag, tag.signature_cost(&sig), hash_type, key.as_slice(), sig.as_slice())?;
                 vm.dstack.push_item(valid)
             }
             None => vm.dstack.push_item(false),

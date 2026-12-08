@@ -2,8 +2,14 @@ use kaspa_consensus_core::mass::{Gram, ScriptUnits};
 
 use crate::pq_signatures::{
     error::PqSignatureError,
+    shrincs,
     slh_dsa::{self, SlhDsaParams},
 };
+
+/// Cost of a stateless SHRINCS signature check, in Schnorr signature operations (see [`PqSigTag::cost`]).
+const SHRINCS_STATELESS_SCHNORR_EQUIVALENTS: u64 = 24;
+/// Cost of a stateful SHRINCS signature check, in Schnorr signature operations (see [`PqSigTag::cost`]).
+const SHRINCS_STATEFUL_SCHNORR_EQUIVALENTS: u64 = 8;
 
 /// The signature schemes `OpCheckSigPq` can verify, selected by its tag byte.
 ///
@@ -15,8 +21,7 @@ use crate::pq_signatures::{
 /// 2026-04-13), in the order of its Table 1. Their parameters follow the draft and may change when
 /// SP 800-230 is final; the final sets are added under new tags rather than by redefining these.
 ///
-/// Tag `0x20` is the stateless component of SHRINCS, a draft Bitcoin BIP; see
-/// [`PqSigTag::ShrincsStateless`].
+/// Tag `0x20` is SHRINCS, a draft Bitcoin BIP; see [`PqSigTag::Shrincs`].
 ///
 /// Further schemes (for example other SP 800-230 sets, or other standardized post-quantum signature
 /// schemes) are added the same way: a new tag, its verifier, and a measured cost. Any other tag is
@@ -44,19 +49,21 @@ pub enum PqSigTag {
     SlhDsaSha2_256_24 = 0x14,
     SlhDsaShake256_24 = 0x15,
 
-    /// The stateless component of SHRINCS (https://github.com/SHRINCS/shrincs-bip, `SHRINCS.md` at commit
-    /// `f6ec72bce4835a4b881a759c464c34c1aeb6d7a8`, 2026-12-07): pure SLH-DSA with an empty context string,
-    /// SHA-256 as at FIPS 205 security category 1, and the SHRINCS parameters `n = 16`, `h = 45`, `d = 5`,
-    /// `h' = 9`, `a = 13`, `k = 10`, `lg_w = 4`, `m = 24` (5,776-byte signatures, budget `2^40`). SHRINCS is a
-    /// draft BIP and its values may change; a changed parameter set is added under a new tag.
+    /// SHRINCS, a draft Bitcoin BIP (https://github.com/SHRINCS/shrincs-bip, `SHRINCS.md` and
+    /// `impl/shrincs.py` at commit `f6ec72bce4835a4b881a759c464c34c1aeb6d7a8`, 2026-12-07), verified as the
+    /// reference `shrincs_verify` does with an empty context string (see [`shrincs`](super::shrincs)). The
+    /// values follow the draft and may change; a changed scheme is added under a new tag.
     ///
-    /// The public key is `pk_seed || sl_root`, 32 bytes: the first 32 bytes of the 48-byte SHRINCS public
-    /// key `pk_seed || sl_root || sf_root`, with `sf_root` dropped. The signature is made by the stateless
-    /// component's `slh_dsa_sign` over the signature hash. A stateless signature from `shrincs_sign` does
-    /// not verify under this tag: it is the indicator byte 0xff followed by an SLH-DSA signature over
-    /// `sf_root || message`, which binds it to the stateful key. The stateful component (FXMSS with
-    /// WOTS+C) is not implemented.
-    ShrincsStateless = 0x20,
+    /// The public key is the 48-byte SHRINCS public key `pk_seed || sl_root || sf_root` and the signature
+    /// is a complete SHRINCS signature, starting with the indicator byte that selects its component:
+    /// `0xff` for the stateless component (SLH-DSA with the SHRINCS parameters, 5,777 bytes) and any
+    /// other value for the stateful component (a WOTS+C signature in a flexible XMSS tree, 548 to 4,619
+    /// bytes depending on the leaf depth). Both sign the same transaction signature hash as the other tags.
+    ///
+    /// The stateful component is a one-time signature scheme: the signer must keep state, and a wallet must
+    /// never sign twice with the same leaf, including after restoring a key from its seed. A signer without
+    /// reliable state uses the stateless component.
+    Shrincs = 0x20,
 }
 
 impl TryFrom<u8> for PqSigTag {
@@ -88,10 +95,11 @@ impl PqSigTag {
         PqSigTag::SlhDsaShake192_24,
         PqSigTag::SlhDsaSha2_256_24,
         PqSigTag::SlhDsaShake256_24,
-        PqSigTag::ShrincsStateless,
+        PqSigTag::Shrincs,
     ];
 
-    /// The SLH-DSA parameter set selected by this tag.
+    /// The SLH-DSA parameter set selected by this tag. For [`PqSigTag::Shrincs`], the parameter set of its
+    /// stateless component.
     pub const fn params(&self) -> &'static SlhDsaParams {
         match self {
             PqSigTag::SlhDsaSha2_128s => &slh_dsa::SLH_DSA_SHA2_128S,
@@ -112,11 +120,40 @@ impl PqSigTag {
             PqSigTag::SlhDsaShake192_24 => &slh_dsa::SLH_DSA_SHAKE_192_24,
             PqSigTag::SlhDsaSha2_256_24 => &slh_dsa::SLH_DSA_SHA2_256_24,
             PqSigTag::SlhDsaShake256_24 => &slh_dsa::SLH_DSA_SHAKE_256_24,
-            PqSigTag::ShrincsStateless => &slh_dsa::SHRINCS_STATELESS,
+            PqSigTag::Shrincs => &slh_dsa::SHRINCS_STATELESS,
         }
     }
 
-    /// Returns the cost (in script units) of one signature check with this tag.
+    /// The public key length of this tag.
+    pub const fn public_key_len(&self) -> usize {
+        match self {
+            PqSigTag::Shrincs => shrincs::PUBLIC_KEY_LEN,
+            _ => self.params().public_key_len(),
+        }
+    }
+
+    /// The exact length a signature of this tag must have. SHRINCS signatures are variable-length, and
+    /// their first byte determines the length; an empty signature is measured against the stateless length.
+    pub fn signature_len(&self, sig: &[u8]) -> usize {
+        match self {
+            PqSigTag::Shrincs => shrincs::signature_len(sig.first().copied().unwrap_or(shrincs::STATELESS_INDICATOR)),
+            _ => self.params().signature_len(),
+        }
+    }
+
+    /// Returns the cost (in script units) of checking `sig` with this tag, charged before it is verified.
+    /// For [`PqSigTag::Shrincs`] the indicator byte selects the path and its cost; a signature without one
+    /// is charged [`PqSigTag::cost`]. For every other tag it is [`PqSigTag::cost`].
+    pub fn signature_cost(&self, sig: &[u8]) -> ScriptUnits {
+        match (self, sig.first()) {
+            (PqSigTag::Shrincs, Some(&shrincs::STATELESS_INDICATOR)) => Gram(1000 * SHRINCS_STATELESS_SCHNORR_EQUIVALENTS).into(),
+            (PqSigTag::Shrincs, Some(_)) => Gram(1000 * SHRINCS_STATEFUL_SCHNORR_EQUIVALENTS).into(),
+            _ => self.cost(),
+        }
+    }
+
+    /// Returns the cost (in script units) of one signature check with this tag. For [`PqSigTag::Shrincs`],
+    /// whose path is not known until the signature is read, it is the higher of the two path costs.
     ///
     /// Prices are in multiples of one Schnorr signature operation at 1000 grams: the measured mean
     /// verification time relative to one Schnorr verification (`benches/pq_signatures.rs`), times 2,
@@ -129,10 +166,13 @@ impl PqSigTag {
     /// For the 128s and 128f sets, `2^40` grinding work reaches about 1.6 times the mean verification
     /// time and no message reaches more than 1.78 to 1.88 times, so twice the mean bounds both.
     ///
-    /// The SHRINCS stateless set was measured later, at 0.695 times the SLH-DSA-SHA2-128s time in the same
-    /// run, and is priced at that fraction of the SLH-DSA-SHA2-128s mean so the two stay comparable. The
-    /// SHRINCS draft gives 467 to 2792 SHA-256 compressions per verification against a mean of about 1578
-    /// for random signatures, so the worst case is 1.77 times the mean and twice the mean bounds it.
+    /// SHRINCS was measured later, relative to SLH-DSA-SHA2-128s in the same run, and each path is priced at
+    /// that fraction of the SLH-DSA-SHA2-128s mean so the tags stay comparable. The draft gives 467 to 2792
+    /// SHA-256 compressions for a stateless verification, against a mean of about 1578 for random
+    /// signatures, so the worst case is 1.77 times the mean; the stateless time of a reference vector
+    /// needing 1682 compressions is scaled to that mean. A stateful verification takes 254 compressions plus
+    /// one per tree level, 255 to 509, with no signer-controlled variance beyond the leaf depth, so it is
+    /// measured at the deepest leaf, the 509-compression maximum.
     pub fn cost(&self) -> ScriptUnits {
         Gram(1000 * self.schnorr_equivalents()).into()
     }
@@ -157,7 +197,13 @@ impl PqSigTag {
             PqSigTag::SlhDsaShake192_24 => 23,
             PqSigTag::SlhDsaSha2_256_24 => 10,
             PqSigTag::SlhDsaShake256_24 => 27,
-            PqSigTag::ShrincsStateless => 24,
+            PqSigTag::Shrincs => {
+                if SHRINCS_STATELESS_SCHNORR_EQUIVALENTS > SHRINCS_STATEFUL_SCHNORR_EQUIVALENTS {
+                    SHRINCS_STATELESS_SCHNORR_EQUIVALENTS
+                } else {
+                    SHRINCS_STATEFUL_SCHNORR_EQUIVALENTS
+                }
+            }
         }
     }
 
@@ -169,7 +215,8 @@ impl PqSigTag {
 
 #[cfg(test)]
 mod tests {
-    use super::PqSigTag;
+    use super::{PqSigTag, SHRINCS_STATEFUL_SCHNORR_EQUIVALENTS, SHRINCS_STATELESS_SCHNORR_EQUIVALENTS};
+    use kaspa_consensus_core::mass::Gram;
     use kaspa_consensus_core::{
         config::params::MAINNET_PARAMS,
         mass::{ComputeBudget, SCRIPT_UNITS_PER_GRAM, ScriptUnits},
@@ -188,7 +235,10 @@ mod tests {
     #[test]
     fn tags_select_the_named_parameter_set() {
         for tag in PqSigTag::ALL {
-            let name = format!("{tag:?}").to_lowercase().replace('_', "");
+            let mut name = format!("{tag:?}").to_lowercase().replace('_', "");
+            if tag == PqSigTag::Shrincs {
+                name += "stateless";
+            }
             let params_name = tag.params().name.to_lowercase().replace(['-', '_'], "");
             assert_eq!(name, params_name, "{tag:?}");
         }
@@ -201,6 +251,24 @@ mod tests {
         for tag in PqSigTag::ALL {
             assert!(tag.cost().0 <= block_script_units, "{tag:?}");
             assert!(tag.cost() <= input_script_units, "{tag:?}");
+        }
+    }
+
+    #[test]
+    fn shrincs_cost_depends_on_the_path() {
+        let shrincs = PqSigTag::Shrincs;
+        let stateless = shrincs.signature_cost(&[0xff]);
+        for indicator in [0x00, 0x01, 0xfe] {
+            assert_eq!(shrincs.signature_cost(&[indicator, 0]), Gram(1000 * SHRINCS_STATEFUL_SCHNORR_EQUIVALENTS).into());
+        }
+        assert_eq!(stateless, Gram(1000 * SHRINCS_STATELESS_SCHNORR_EQUIVALENTS).into());
+        // Without an indicator, and wherever the path is not known, the higher cost is charged.
+        assert_eq!(shrincs.signature_cost(&[]), shrincs.cost());
+        assert_eq!(shrincs.cost(), stateless.max(shrincs.signature_cost(&[0x00])));
+        assert_eq!(super::super::compute_pq_sig_cost(PqSigTag::Shrincs as u8), shrincs.cost());
+        // Every other tag charges its fixed cost.
+        for tag in PqSigTag::ALL.into_iter().filter(|tag| *tag != PqSigTag::Shrincs) {
+            assert_eq!(tag.signature_cost(&[0xff]), tag.cost(), "{tag:?}");
         }
     }
 

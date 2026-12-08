@@ -1,10 +1,11 @@
 //! Post-quantum signature verification for `OpCheckSigPq`.
 //!
-//! The scheme is selected by a tag byte (see [`tags::PqSigTag`]). All supported schemes are
-//! SLH-DSA parameter sets (FIPS 205 and the SP 800-230 initial public draft), verified by the
-//! in-house implementation in [`slh_dsa`].
+//! The scheme is selected by a tag byte (see [`tags::PqSigTag`]). The supported schemes are SLH-DSA
+//! parameter sets (FIPS 205 and the SP 800-230 initial public draft), verified by the in-house
+//! implementation in [`slh_dsa`], and the SHRINCS draft, verified by [`shrincs`].
 
 pub mod error;
+pub mod shrincs;
 pub mod slh_dsa;
 pub mod tags;
 #[cfg(test)]
@@ -38,14 +39,17 @@ pub(crate) fn parse_tag(dstack: &mut Stack) -> Result<PqSigTag, TxScriptError> {
 /// Returns an error if the public key or signature does not have the exact length of the selected
 /// parameter set, and `Ok(false)` if a well-formed signature does not verify.
 pub(crate) fn verify_pq_signature(tag: PqSigTag, pub_key: &[u8], sig: &[u8], msg_hash: &[u8]) -> Result<bool, TxScriptError> {
-    let params = tag.params();
-    if pub_key.len() != params.public_key_len() {
-        return Err(PqSignatureError::InvalidPublicKeyLength(pub_key.len(), params.public_key_len()).into());
+    if pub_key.len() != tag.public_key_len() {
+        return Err(PqSignatureError::InvalidPublicKeyLength(pub_key.len(), tag.public_key_len()).into());
     }
-    if sig.len() != params.signature_len() {
-        return Err(PqSignatureError::InvalidSignatureLength(sig.len(), params.signature_len()).into());
+    let sig_len = tag.signature_len(sig);
+    if sig.len() != sig_len {
+        return Err(PqSignatureError::InvalidSignatureLength(sig.len(), sig_len).into());
     }
-    Ok(slh_dsa::slh_verify(params, msg_hash, sig, pub_key))
+    match tag {
+        PqSigTag::Shrincs => Ok(shrincs::shrincs_verify(msg_hash, sig, pub_key)),
+        _ => Ok(slh_dsa::slh_verify(tag.params(), msg_hash, sig, pub_key)),
+    }
 }
 
 /// Computes the cost (in script units) of a post-quantum signature check based on its tag byte.

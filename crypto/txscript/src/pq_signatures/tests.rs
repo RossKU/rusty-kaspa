@@ -599,7 +599,7 @@ fn test_multisig_pq_script_units_upper_bound() {
 
     // One check per key, signed or not, for every tag.
     for tag in PqSigTag::ALL {
-        let pk = vec![0u8; tag.params().public_key_len()];
+        let pk = vec![0u8; tag.public_key_len()];
         for (required, num_keys) in [(2, 3), (3, 5), (1, 17)] {
             let redeem_script = multisig_redeem_script_pq(std::iter::repeat_n(&pk, num_keys), required, tag).unwrap();
             let spk = pay_to_script_hash_script(&redeem_script);
@@ -637,4 +637,127 @@ fn test_multisig_pq_script_units_upper_bound() {
             expected
         );
     }
+}
+
+/// Signatures by the SHRINCS reference implementation over the signature hashes of the transactions below;
+/// the header of the fixture file states their source.
+const SHRINCS_FIXTURE: &str = include_str!("test-data/shrincs_opcode_signatures.txt");
+
+fn shrincs_field(name: &str) -> Vec<u8> {
+    let line = SHRINCS_FIXTURE.lines().find_map(|line| line.strip_prefix(name).and_then(|rest| rest.strip_prefix('='))).expect(name);
+    crate::hex::decode(line).expect("fixture hex")
+}
+
+fn sig_hash_all(tx: &MutableTransaction<Transaction>) -> String {
+    let reused_values = SigHashReusedValuesUnsync::new();
+    faster_hex::hex_string(calc_schnorr_signature_hash(&tx.as_verifiable(), 0, SIG_HASH_ALL, &reused_values).as_bytes().as_slice())
+}
+
+fn with_hash_type(sig: &[u8]) -> Vec<u8> {
+    [sig, &[SIG_HASH_ALL.to_u8()]].concat()
+}
+
+#[test]
+fn test_checksigpq_shrincs_both_paths() {
+    const SHRINCS: PqSigTag = PqSigTag::Shrincs;
+    let pk = shrincs_field("pk_a");
+    let tx = plain_input(&pk, SHRINCS as u8, false, 0);
+    assert_eq!(
+        sig_hash_all(&tx),
+        faster_hex::hex_string(&shrincs_field("single_sighash")),
+        "the fixture signs another signature hash"
+    );
+
+    let stateful = shrincs_field("single_stateful_sig");
+    let stateless = shrincs_field("single_stateless_sig");
+    assert_ne!(stateful[0], 0xff);
+    assert_eq!(stateless[0], 0xff);
+    for sig in [&stateful, &stateless] {
+        let mut tx = tx.clone();
+        tx.tx.inputs[0].signature_script = sig_push(&with_hash_type(sig));
+        let used = execute_input(&tx, pq_flags(), ScriptUnits(u64::MAX)).unwrap();
+
+        // The path's cost is charged before verification, and only that cost.
+        let cost = SHRINCS.signature_cost(sig);
+        // The rest is the ordinary cost of the pushes, far below either path's cost.
+        assert!(used >= cost && used.0 - cost.0 < SHRINCS.signature_cost(&stateful).0, "used {used:?}, path cost {cost:?}");
+        assert!(matches!(
+            execute_input(&tx, pq_flags(), ScriptUnits(cost.0 - 1)),
+            Err(TxScriptError::ExceededCommittedScriptUnits { .. })
+        ));
+
+        // The same signature on a transaction with a different signature hash fails.
+        let mut other = plain_input(&pk, SHRINCS as u8, false, 1);
+        other.tx.inputs[0].signature_script = sig_push(&with_hash_type(sig));
+        assert_eq!(execute_input(&other, pq_flags(), ScriptUnits(u64::MAX)), Err(TxScriptError::EvalFalse));
+
+        // A tampered public key fails, and a public key of another length is an error.
+        for offset in [0, 16, 32] {
+            let mut wrong_pk = pk.clone();
+            wrong_pk[offset] ^= 0x01;
+            let mut tx = plain_input(&wrong_pk, SHRINCS as u8, false, 0);
+            tx.tx.inputs[0].signature_script = sig_push(&with_hash_type(sig));
+            assert_eq!(execute_input(&tx, pq_flags(), ScriptUnits(u64::MAX)), Err(TxScriptError::EvalFalse));
+        }
+        let mut tx_short_pk = plain_input(&pk[..32], SHRINCS as u8, false, 0);
+        tx_short_pk.tx.inputs[0].signature_script = sig_push(&with_hash_type(sig));
+        assert_eq!(
+            execute_input(&tx_short_pk, pq_flags(), ScriptUnits(u64::MAX)),
+            Err(PqSignatureError::InvalidPublicKeyLength(32, 48).into())
+        );
+    }
+    assert!(SHRINCS.signature_cost(&stateful) < SHRINCS.signature_cost(&stateless));
+    assert_eq!(SHRINCS.cost(), SHRINCS.signature_cost(&stateful).max(SHRINCS.signature_cost(&stateless)));
+
+    // The indicator byte fixes the signature length: another indicator, or another length, is an error.
+    let mut tx_bad = tx.clone();
+    let mut wrong_indicator = stateful.clone();
+    wrong_indicator[0] = 0xff;
+    tx_bad.tx.inputs[0].signature_script = sig_push(&with_hash_type(&wrong_indicator));
+    assert_eq!(
+        execute_input(&tx_bad, pq_flags(), ScriptUnits(u64::MAX)),
+        Err(PqSignatureError::InvalidSignatureLength(stateful.len(), 5_777).into())
+    );
+    for sig in [&stateful[..stateful.len() - 1], &[stateless.as_slice(), &[0]].concat()] {
+        tx_bad.tx.inputs[0].signature_script = sig_push(&with_hash_type(sig));
+        let expected = PqSigTag::Shrincs.signature_len(sig);
+        assert_eq!(
+            execute_input(&tx_bad, pq_flags(), ScriptUnits(u64::MAX)),
+            Err(PqSignatureError::InvalidSignatureLength(sig.len(), expected).into())
+        );
+    }
+}
+
+#[test]
+fn test_checkmultisigpq_shrincs() {
+    const SHRINCS: PqSigTag = PqSigTag::Shrincs;
+    let (pk_a, pk_b) = (shrincs_field("pk_a"), shrincs_field("pk_b"));
+    let redeem_script = multisig_redeem_script_pq([&pk_a, &pk_b].into_iter(), 2, SHRINCS).unwrap();
+    let entry = UtxoEntry::new(100_000, ScriptPublicKey::new(0, redeem_script.into()), 0, false, None);
+    let tx = spending_tx(0, &entry);
+    assert_eq!(
+        sig_hash_all(&tx),
+        faster_hex::hex_string(&shrincs_field("multisig_sighash")),
+        "the fixture signs another signature hash"
+    );
+
+    // Key A signs statelessly and key B statefully.
+    let sig_a = with_hash_type(&shrincs_field("multisig_stateless_sig_a"));
+    let sig_b = with_hash_type(&shrincs_field("multisig_stateful_sig_b"));
+    assert_eq!((sig_a[0], sig_b[0] != 0xff), (0xff, true));
+    let spend = |sigs: &[&[u8]]| {
+        let mut tx = tx.clone();
+        tx.tx.inputs[0].signature_script = multisig_spend(sigs, &[0b11]);
+        execute_input(&tx, pq_flags(), ScriptUnits(u64::MAX))
+    };
+
+    // Every check is charged the tag's highest cost, whichever path the signature takes.
+    let used = spend(&[&sig_a, &sig_b]).unwrap();
+    let checks = ScriptUnits(2 * SHRINCS.cost().0);
+    assert!(used >= checks && used.0 - checks.0 < SHRINCS.signature_cost(&sig_b).0, "used {used:?}");
+
+    assert_eq!(spend(&[&sig_b, &sig_a]), Err(TxScriptError::NullFail));
+    let mut tampered = sig_b.clone();
+    tampered[100] ^= 0x01;
+    assert_eq!(spend(&[&sig_a, &tampered]), Err(TxScriptError::NullFail));
 }

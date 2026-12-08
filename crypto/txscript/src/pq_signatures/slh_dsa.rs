@@ -156,20 +156,26 @@ pub const SLH_DSA_SHA2_256_24: SlhDsaParams = SlhDsaParams::new("SLH-DSA-SHA2-25
 pub const SLH_DSA_SHAKE_256_24: SlhDsaParams =
     SlhDsaParams::new("SLH-DSA-SHAKE-256-24", HashFamily::Shake, 32, 21, 1, 21, 25, 12, 2, 41);
 
-/// The stateless component of SHRINCS, a draft Bitcoin BIP (https://github.com/SHRINCS/shrincs-bip,
-/// `SHRINCS.md` at commit `f6ec72bc`, 2026-12-07): FIPS 205 SLH-DSA instantiated with SHA-256 as at
-/// security category 1, with `n = 16`, `h = 45`, `d = 5`, `h' = 9`, `a = 13`, `k = 10`, `lg_w = 4`,
-/// `m = 24` and a budget of `2^40` signatures. Draft values, subject to change.
+/// The stateless component of SHRINCS, a draft Bitcoin BIP (see [`super::shrincs`]): FIPS 205 SLH-DSA
+/// instantiated with SHA-256 as at security category 1, with `n = 16`, `h = 45`, `d = 5`, `h' = 9`,
+/// `a = 13`, `k = 10`, `lg_w = 4`, `m = 24` and a budget of `2^40` signatures. Draft values, subject to
+/// change.
 pub const SHRINCS_STATELESS: SlhDsaParams = SlhDsaParams::new("SHRINCS-Stateless", HashFamily::Sha2, 16, 45, 5, 9, 13, 10, 4, 24);
 
 /// Verifies a pure SLH-DSA signature with an empty context string (FIPS 205 Algorithm 24, slh_verify).
 ///
 /// Returns `false` if `pk` or `sig` does not have the exact length the parameter set requires.
 pub fn slh_verify(params: &SlhDsaParams, msg: &[u8], sig: &[u8], pk: &[u8]) -> bool {
+    slh_verify_prefixed(params, &[], msg, sig, pk)
+}
+
+/// [`slh_verify`] over the message `msg_prefix || msg`, without copying it.
+pub(super) fn slh_verify_prefixed(params: &SlhDsaParams, msg_prefix: &[u8], msg: &[u8], sig: &[u8], pk: &[u8]) -> bool {
     if pk.len() != params.public_key_len() || sig.len() != params.signature_len() {
         return false;
     }
     let (pk_seed, pk_root) = pk.split_at(params.n);
+    let msg = [msg_prefix, msg];
     match (params.family, params.n) {
         (HashFamily::Sha2, 16) => slh_verify_internal(params, &Sha2Hashes::<Sha256>::new(pk_seed, 64), msg, sig, pk_seed, pk_root),
         (HashFamily::Sha2, _) => slh_verify_internal(params, &Sha2Hashes::<Sha512>::new(pk_seed, 128), msg, sig, pk_seed, pk_root),
@@ -177,13 +183,13 @@ pub fn slh_verify(params: &SlhDsaParams, msg: &[u8], sig: &[u8], pk: &[u8]) -> b
     }
 }
 
-/// FIPS 205 Algorithm 20, slh_verify_internal, over `M' = toByte(0, 1) || toByte(0, 1) || msg`.
+/// FIPS 205 Algorithm 20, slh_verify_internal, over `M' = toByte(0, 1) || toByte(0, 1) || msg[0] || msg[1]`.
 ///
 /// The caller has checked `sig.len() == params.signature_len()`.
 fn slh_verify_internal<I: Instantiation>(
     p: &SlhDsaParams,
     hashes: &I,
-    msg: &[u8],
+    msg: [&[u8]; 2],
     sig: &[u8],
     pk_seed: &[u8],
     pk_root: &[u8],
@@ -388,7 +394,7 @@ fn low_bits_mask(bits: usize) -> u64 {
 
 /// A hash address (FIPS 205 Section 4.2, Figure 2).
 #[derive(Copy, Clone, Default)]
-struct Adrs([u8; 32]);
+pub(super) struct Adrs([u8; 32]);
 
 impl Adrs {
     fn set_word(&mut self, offset: usize, value: u32) {
@@ -399,17 +405,17 @@ impl Adrs {
         u32::from_be_bytes([self.0[offset], self.0[offset + 1], self.0[offset + 2], self.0[offset + 3]])
     }
 
-    fn set_layer_address(&mut self, layer: u32) {
+    pub(super) fn set_layer_address(&mut self, layer: u32) {
         self.set_word(0, layer);
     }
 
-    fn set_tree_address(&mut self, tree: u64) {
+    pub(super) fn set_tree_address(&mut self, tree: u64) {
         // The tree address is 12 bytes; its top four bytes are always zero for supported heights.
         self.0[4..8].fill(0);
         self.0[8..16].copy_from_slice(&tree.to_be_bytes());
     }
 
-    fn set_type_and_clear(&mut self, typ: u32) {
+    pub(super) fn set_type_and_clear(&mut self, typ: u32) {
         self.set_word(16, typ);
         self.0[20..32].fill(0);
     }
@@ -422,7 +428,7 @@ impl Adrs {
         self.word(20)
     }
 
-    fn set_chain_address(&mut self, index: u32) {
+    pub(super) fn set_chain_address(&mut self, index: u32) {
         self.set_word(24, index);
     }
 
@@ -430,7 +436,7 @@ impl Adrs {
         self.set_word(24, height);
     }
 
-    fn set_hash_address(&mut self, index: u32) {
+    pub(super) fn set_hash_address(&mut self, index: u32) {
         self.set_word(28, index);
     }
 
@@ -444,7 +450,7 @@ impl Adrs {
 
     /// The 22-byte compressed address used by the SHA2 instantiations (FIPS 205 Section 11.2, Figure 18):
     /// `ADRS[3] || ADRS[8:16] || ADRS[19] || ADRS[20:32]`.
-    fn compressed(&self) -> [u8; 22] {
+    pub(super) fn compressed(&self) -> [u8; 22] {
         let mut out = [0u8; 22];
         out[0] = self.0[3];
         out[1..9].copy_from_slice(&self.0[8..16]);
@@ -455,7 +461,7 @@ impl Adrs {
 }
 
 /// Finalizes a hash state into an output of at most the state's natural length (`Trunc_n`).
-trait FinalizeTruncated {
+pub(super) trait FinalizeTruncated {
     fn finalize_truncated(self, out: &mut [u8]);
 }
 
@@ -481,7 +487,7 @@ impl FinalizeTruncated for Shake256 {
 ///
 /// `F`, `H` and `T_l` all have the form `Hash(PK.seed || pad || ADRS || M)`, so each instantiation keeps
 /// the state after absorbing the constant `PK.seed || pad` prefix and clones it per call.
-trait Instantiation {
+pub(super) trait Instantiation {
     type F: Clone + Update + FinalizeTruncated;
     type T: Clone + Update + FinalizeTruncated;
 
@@ -489,8 +495,8 @@ trait Instantiation {
     fn t_prefix(&self) -> &Self::T;
     fn absorb_adrs(state: &mut impl Update, adrs: &Adrs);
 
-    /// `H_msg(R, PK.seed, PK.root, M')` for `M' = toByte(0, 1) || toByte(0, 1) || msg`.
-    fn h_msg(&self, r: &[u8], pk_seed: &[u8], pk_root: &[u8], msg: &[u8], out: &mut [u8]);
+    /// `H_msg(R, PK.seed, PK.root, M')` for `M' = toByte(0, 1) || toByte(0, 1) || msg[0] || msg[1]`.
+    fn h_msg(&self, r: &[u8], pk_seed: &[u8], pk_root: &[u8], msg: [&[u8]; 2], out: &mut [u8]);
 
     /// `F(PK.seed, ADRS, M1)`. Only the first `n` bytes of the result are meaningful.
     fn f(&self, adrs: &Adrs, m1: &[u8]) -> [u8; MAX_N] {
@@ -522,14 +528,14 @@ trait Instantiation {
 
 /// The SHA2 instantiation (FIPS 205 Sections 11.2.1 and 11.2.2). `T` is the hash used for `H`, `T_l`
 /// and `H_msg`: SHA-256 when `n = 16` and SHA-512 otherwise. `F` always uses SHA-256.
-struct Sha2Hashes<T> {
+pub(super) struct Sha2Hashes<T> {
     f_prefix: Sha256,
     t_prefix: T,
 }
 
 impl<T: Default + Update> Sha2Hashes<T> {
     /// `t_block_len` is the block length of `T`, which the `toByte(0, block - n)` padding fills up to.
-    fn new(pk_seed: &[u8], t_block_len: usize) -> Self {
+    pub(super) fn new(pk_seed: &[u8], t_block_len: usize) -> Self {
         const ZEROS: [u8; 128] = [0; 128];
         let mut f_prefix = Sha256::default();
         f_prefix.update(pk_seed);
@@ -558,13 +564,13 @@ impl<T: Clone + Default + Update + FixedOutput + FinalizeTruncated> Instantiatio
     }
 
     /// `MGF1-Hash(R || PK.seed || Hash(R || PK.seed || PK.root || M'), m)`, with MGF1 as in RFC 8017 B.2.1.
-    fn h_msg(&self, r: &[u8], pk_seed: &[u8], pk_root: &[u8], msg: &[u8], out: &mut [u8]) {
+    fn h_msg(&self, r: &[u8], pk_seed: &[u8], pk_root: &[u8], msg: [&[u8]; 2], out: &mut [u8]) {
         let mut inner = T::default();
         inner.update(r);
         inner.update(pk_seed);
         inner.update(pk_root);
         inner.update(&PURE_EMPTY_CONTEXT_PREFIX);
-        inner.update(msg);
+        msg.iter().for_each(|part| inner.update(part));
         let inner = inner.finalize_fixed();
 
         let mut mgf_seed = T::default();
@@ -609,13 +615,13 @@ impl Instantiation for ShakeHashes {
     }
 
     /// `SHAKE256(R || PK.seed || PK.root || M', 8m)`.
-    fn h_msg(&self, r: &[u8], pk_seed: &[u8], pk_root: &[u8], msg: &[u8], out: &mut [u8]) {
+    fn h_msg(&self, r: &[u8], pk_seed: &[u8], pk_root: &[u8], msg: [&[u8]; 2], out: &mut [u8]) {
         let mut state = Shake256::default();
         state.update(r);
         state.update(pk_seed);
         state.update(pk_root);
         state.update(&PURE_EMPTY_CONTEXT_PREFIX);
-        state.update(msg);
+        msg.iter().for_each(|part| state.update(part));
         state.finalize_truncated(out);
     }
 }
@@ -871,28 +877,11 @@ mod tests {
 
     const SHRINCS_FIXTURE: &str = include_str!("test-data/shrincs_stateless_reference.txt");
 
-    /// A signature of the SHRINCS reference implementation's stateless component (`slh_dsa_sign`) over a
-    /// 32-byte message with an empty context, which is what `OpCheckSigPq` verifies under tag 0x20.
+    /// A signature of the SHRINCS reference implementation's stateless component alone (`slh_dsa_sign`)
+    /// over a 32-byte message with an empty context. Complete SHRINCS signatures are tested in `shrincs`.
     #[test]
     fn test_shrincs_stateless_reference_vector() {
         assert_fixture(&SHRINCS_STATELESS, SHRINCS_FIXTURE);
-    }
-
-    /// A complete stateless SHRINCS signature (`shrincs_sign` without state) is the indicator byte 0xff
-    /// followed by an SLH-DSA signature over `sf_root || message`, under `pk_seed || sl_root`.
-    #[test]
-    fn test_shrincs_full_stateless_signature_layout() {
-        let shrincs_pk = fixture_field(SHRINCS_FIXTURE, "shrincs_pk=");
-        let pk = fixture_field(SHRINCS_FIXTURE, "pk=");
-        let msg = fixture_field(SHRINCS_FIXTURE, "shrincs_msg=");
-        let shrincs_sig = fixture_field(SHRINCS_FIXTURE, "shrincs_sig=");
-        let (pk_seed_and_sl_root, sf_root) = shrincs_pk.split_at(32);
-        assert_eq!(pk_seed_and_sl_root, pk);
-        let (indicator, sig) = shrincs_sig.split_first().unwrap();
-        assert_eq!(*indicator, 0xff);
-        let bound_msg = [sf_root, &msg].concat();
-        assert_accepts_and_rejects(&SHRINCS_STATELESS, &bound_msg, &pk, sig);
-        assert!(!slh_verify(&SHRINCS_STATELESS, &msg, sig, &pk));
     }
 
     /// Deterministic filler bytes for the test signer below.
@@ -946,7 +935,7 @@ mod tests {
         let mut r = [0u8; MAX_N];
         for attempt in 0u64.. {
             r[..8].copy_from_slice(&attempt.to_le_bytes());
-            hashes.h_msg(&r[..n], pk_seed, pk_root, msg, digest);
+            hashes.h_msg(&r[..n], pk_seed, pk_root, [msg, &[]], digest);
             if split_digest(p, digest).2 == leaf {
                 break;
             }

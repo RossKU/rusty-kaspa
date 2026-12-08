@@ -1023,11 +1023,19 @@ impl<'a, T: VerifiableTransaction, Reused: SigHashReusedValues> TxScriptEngine<'
         }
     }
 
-    /// Checks a post-quantum signature over the same transaction signature hash `OpCheckSig` signs.
-    fn check_pq_signature(&mut self, tag: PqSigTag, hash_type: SigHashType, key: &[u8], sig: &[u8]) -> Result<bool, TxScriptError> {
+    /// Checks a post-quantum signature over the same transaction signature hash `OpCheckSig` signs, after
+    /// consuming `cost`.
+    fn check_pq_signature(
+        &mut self,
+        tag: PqSigTag,
+        cost: ScriptUnits,
+        hash_type: SigHashType,
+        key: &[u8],
+        sig: &[u8],
+    ) -> Result<bool, TxScriptError> {
         match self.script_source {
             ScriptSource::TxInput { tx, idx, .. } => {
-                self.consume_script_units(tag.cost())?;
+                self.consume_script_units(cost)?;
                 let msg_hash = calc_schnorr_signature_hash(tx, idx, hash_type, self.reused_values);
                 verify_pq_signature(tag, key, sig, &msg_hash.as_bytes())
             }
@@ -1061,7 +1069,7 @@ impl<'a, T: VerifiableTransaction, Reused: SigHashReusedValues> TxScriptEngine<'
             true => self.dstack.split_off(self.dstack.len() - num_keys_usize),
             false => return Err(TxScriptError::InvalidStackOperation(num_keys_usize, self.dstack.len())),
         };
-        let pub_key_len = tag.params().public_key_len();
+        let pub_key_len = tag.public_key_len();
         if let Some(pub_key) = pub_keys.iter().find(|pub_key| pub_key.len() != pub_key_len) {
             return Err(PqSignatureError::InvalidPublicKeyLength(pub_key.len(), pub_key_len).into());
         }
@@ -1094,7 +1102,8 @@ impl<'a, T: VerifiableTransaction, Reused: SigHashReusedValues> TxScriptEngine<'
         for (signature, key_idx) in signatures.iter().zip(signers) {
             let (&typ, signature) = signature.split_last().expect("checked that is not empty");
             let hash_type = SigHashType::from_u8(typ).map_err(|_| TxScriptError::InvalidSigHashType(typ))?;
-            if !self.check_pq_signature(tag, hash_type, pub_keys[key_idx].as_slice(), signature)? {
+            // Every check is charged the tag's highest cost, as the static estimate assumes.
+            if !self.check_pq_signature(tag, tag.cost(), hash_type, pub_keys[key_idx].as_slice(), signature)? {
                 return Err(TxScriptError::NullFail);
             }
         }

@@ -18,8 +18,9 @@ macro_rules! fips205_signature {
 }
 
 /// A public key and signature for each tag. The FIPS 205 sets use `fips205` signatures. No external signer
-/// covers the SP 800-230 ipd sets, so those use random bytes of the right lengths: verification performs the
-/// same work whether or not the signature is valid (the root comparison is the last step).
+/// covers the SP 800-230 ipd sets or the SHRINCS stateless set, so those use random bytes of the right
+/// lengths: verification performs the same work whether or not the signature is valid (the root comparison
+/// is the last step).
 fn fixture(tag: PqSigTag, rng: &mut StdRng) -> (Vec<u8>, Vec<u8>) {
     match tag {
         PqSigTag::SlhDsaSha2_128s => fips205_signature!(slh_dsa_sha2_128s),

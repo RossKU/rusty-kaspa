@@ -232,7 +232,7 @@ fn test_checksigpq_tag_errors() {
         execute_input(&tx, pq_flags(), ScriptUnits(u64::MAX))
     };
 
-    for unknown in [0x0d, 0x0f, 0x16, 0x20, 0x7f, 0xff] {
+    for unknown in [0x0d, 0x0f, 0x16, 0x1f, 0x21, 0x7f, 0xff] {
         assert_eq!(run(checksig_script(&pk, unknown, false)), Err(PqSignatureError::UnknownTag(unknown).into()), "{unknown:#04x}");
     }
 

@@ -1,8 +1,9 @@
 //! SLH-DSA signature verification (FIPS 205).
 //!
 //! Implements `slh_verify` (FIPS 205 Algorithm 24) in its pure form with an empty context string,
-//! for the twelve FIPS 205 parameter sets (Table 2) and the six limited-signature parameter sets of
-//! the SP 800-230 initial public draft (Table 1). Only verification is implemented.
+//! for the twelve FIPS 205 parameter sets (Table 2), the six limited-signature parameter sets of
+//! the SP 800-230 initial public draft (Table 1), and the parameter set of the stateless component
+//! of the SHRINCS draft. Only verification is implemented.
 //!
 //! All working state lives in fixed-size stack buffers sized for the largest supported parameter
 //! set, so verification does not allocate. Public key and signature lengths are checked before any
@@ -154,6 +155,12 @@ pub const SLH_DSA_SHA2_256_24: SlhDsaParams = SlhDsaParams::new("SLH-DSA-SHA2-25
 /// SLH-DSA-SHAKE-256-24 (NIST SP 800-230 ipd, April 2026, Table 1). Draft values, subject to change.
 pub const SLH_DSA_SHAKE_256_24: SlhDsaParams =
     SlhDsaParams::new("SLH-DSA-SHAKE-256-24", HashFamily::Shake, 32, 21, 1, 21, 25, 12, 2, 41);
+
+/// The stateless component of SHRINCS, a draft Bitcoin BIP (https://github.com/SHRINCS/shrincs-bip,
+/// `SHRINCS.md` at commit `f6ec72bc`, 2026-12-07): FIPS 205 SLH-DSA instantiated with SHA-256 as at
+/// security category 1, with `n = 16`, `h = 45`, `d = 5`, `h' = 9`, `a = 13`, `k = 10`, `lg_w = 4`,
+/// `m = 24` and a budget of `2^40` signatures. Draft values, subject to change.
+pub const SHRINCS_STATELESS: SlhDsaParams = SlhDsaParams::new("SHRINCS-Stateless", HashFamily::Sha2, 16, 45, 5, 9, 13, 10, 4, 24);
 
 /// Verifies a pure SLH-DSA signature with an empty context string (FIPS 205 Algorithm 24, slh_verify).
 ///
@@ -642,9 +649,15 @@ mod tests {
         SLH_DSA_SHAKE_256_24,
     ];
 
+    /// Every supported parameter set.
+    fn all_sets() -> impl Iterator<Item = &'static SlhDsaParams> {
+        FIPS_205_SETS.iter().chain(SP_800_230_IPD_SETS.iter()).chain(std::iter::once(&SHRINCS_STATELESS))
+    }
+
     #[test]
     fn test_derived_lengths_match_published_tables() {
-        // (public key bytes, signature bytes) from FIPS 205 Table 2 and SP 800-230 ipd Table 1.
+        // (public key bytes, signature bytes) from FIPS 205 Table 2, SP 800-230 ipd Table 1 and the
+        // SHRINCS `SPHX_SIGNATURE_SIZE` (its 5,777-byte stateless signature less the indicator byte).
         let expected = [
             (32, 7_856),
             (32, 7_856),
@@ -664,8 +677,10 @@ mod tests {
             (48, 7_752),
             (64, 14_944),
             (64, 14_944),
+            (32, 5_776),
         ];
-        for (p, (pk_len, sig_len)) in FIPS_205_SETS.iter().chain(SP_800_230_IPD_SETS.iter()).zip(expected) {
+        assert_eq!(all_sets().count(), expected.len());
+        for (p, (pk_len, sig_len)) in all_sets().zip(expected) {
             assert_eq!(p.public_key_len(), pk_len, "{}", p.name);
             assert_eq!(p.signature_len(), sig_len, "{}", p.name);
         }
@@ -673,7 +688,7 @@ mod tests {
 
     #[test]
     fn test_params_fit_fixed_buffers() {
-        for p in FIPS_205_SETS.iter().chain(SP_800_230_IPD_SETS.iter()) {
+        for p in all_sets() {
             assert!(p.n <= MAX_N && p.wots_len() <= MAX_LEN && p.k <= MAX_K && p.m <= MAX_M, "{}", p.name);
             assert_eq!(p.hp * p.d, p.h, "{}", p.name);
             // H_msg covers the FORS message digest and both hypertree indices (Algorithm 20, lines 9-11).
@@ -695,6 +710,8 @@ mod tests {
         assert_eq!(SLH_DSA_SHA2_128_24.wots_len(), 64 + 4);
         assert_eq!(SLH_DSA_SHA2_192_24.wots_len(), 64 + 3);
         assert_eq!(SLH_DSA_SHA2_256_24.wots_len(), 128 + 5);
+        // SHRINCS WOTS_TW_CHAIN_COUNT1 and WOTS_TW_CHAIN_COUNT2.
+        assert_eq!(SHRINCS_STATELESS.wots_len(), 32 + 3);
     }
 
     #[test]
@@ -789,7 +806,7 @@ mod tests {
 
         // The same bytes under any other parameter set are rejected, whether the lengths happen to
         // match (SHA2 vs SHAKE of the same shape) or not.
-        for other in FIPS_205_SETS.iter().chain(SP_800_230_IPD_SETS.iter()).filter(|other| other.name != p.name) {
+        for other in all_sets().filter(|other| other.name != p.name) {
             assert!(!slh_verify(other, msg, sig, pk), "{}: accepted under {}", p.name, other.name);
         }
     }
@@ -826,12 +843,13 @@ mod tests {
 
     /// Checks a signature from a fixture file holding `pk=`, `msg=` and `sig=` hex lines.
     fn assert_fixture(p: &SlhDsaParams, fixture: &str) {
-        let field = |name: &str| {
-            let line = fixture.lines().find_map(|line| line.strip_prefix(name)).expect("fixture field");
-            crate::hex::decode(line).expect("fixture hex")
-        };
-        let (pk, msg, sig) = (field("pk="), field("msg="), field("sig="));
+        let (pk, msg, sig) = (fixture_field(fixture, "pk="), fixture_field(fixture, "msg="), fixture_field(fixture, "sig="));
         assert_accepts_and_rejects(p, &msg, &pk, &sig);
+    }
+
+    fn fixture_field(fixture: &str, name: &str) -> Vec<u8> {
+        let line = fixture.lines().find_map(|line| line.strip_prefix(name)).expect("fixture field");
+        crate::hex::decode(line).expect("fixture hex")
     }
 
     // Signatures produced by independent implementations; the header of each fixture file states its source.
@@ -850,6 +868,32 @@ mod tests {
     sp800_230_ipd_vector!(test_sp800_230_shake_192_24_python_vector, SLH_DSA_SHAKE_192_24, "slh_dsa_shake_192_24_python.txt");
     sp800_230_ipd_vector!(test_sp800_230_sha2_256_24_python_vector, SLH_DSA_SHA2_256_24, "slh_dsa_sha2_256_24_python.txt");
     sp800_230_ipd_vector!(test_sp800_230_shake_256_24_python_vector, SLH_DSA_SHAKE_256_24, "slh_dsa_shake_256_24_python.txt");
+
+    const SHRINCS_FIXTURE: &str = include_str!("test-data/shrincs_stateless_reference.txt");
+
+    /// A signature of the SHRINCS reference implementation's stateless component (`slh_dsa_sign`) over a
+    /// 32-byte message with an empty context, which is what `OpCheckSigPq` verifies under tag 0x20.
+    #[test]
+    fn test_shrincs_stateless_reference_vector() {
+        assert_fixture(&SHRINCS_STATELESS, SHRINCS_FIXTURE);
+    }
+
+    /// A complete stateless SHRINCS signature (`shrincs_sign` without state) is the indicator byte 0xff
+    /// followed by an SLH-DSA signature over `sf_root || message`, under `pk_seed || sl_root`.
+    #[test]
+    fn test_shrincs_full_stateless_signature_layout() {
+        let shrincs_pk = fixture_field(SHRINCS_FIXTURE, "shrincs_pk=");
+        let pk = fixture_field(SHRINCS_FIXTURE, "pk=");
+        let msg = fixture_field(SHRINCS_FIXTURE, "shrincs_msg=");
+        let shrincs_sig = fixture_field(SHRINCS_FIXTURE, "shrincs_sig=");
+        let (pk_seed_and_sl_root, sf_root) = shrincs_pk.split_at(32);
+        assert_eq!(pk_seed_and_sl_root, pk);
+        let (indicator, sig) = shrincs_sig.split_first().unwrap();
+        assert_eq!(*indicator, 0xff);
+        let bound_msg = [sf_root, &msg].concat();
+        assert_accepts_and_rejects(&SHRINCS_STATELESS, &bound_msg, &pk, sig);
+        assert!(!slh_verify(&SHRINCS_STATELESS, &msg, sig, &pk));
+    }
 
     /// Deterministic filler bytes for the test signer below.
     fn filler(label: &[u8], index: usize) -> [u8; MAX_N] {

@@ -730,16 +730,44 @@ mod tests {
     /// A message the size of a transaction signature hash.
     const MSG: [u8; 32] = [0x5a; 32];
 
+    /// Offsets of the n-byte blocks of a signature in signature order (FIPS 205 Section 9.2): `R`, then each
+    /// FORS tree's secret and authentication path, then each hypertree layer's WOTS+ chain values and
+    /// XMSS authentication path. Each offset is paired with whether the block is the first or last of
+    /// its run, so a sample of every block type is available.
+    fn signature_blocks(p: &SlhDsaParams) -> Vec<(usize, bool)> {
+        let mut blocks = vec![(0, true)];
+        let mut run = |count: usize| {
+            let start = blocks.last().map_or(0, |(offset, _)| offset + p.n);
+            blocks.extend((0..count).map(|i| (start + i * p.n, i == 0 || i + 1 == count)));
+        };
+        for _ in 0..p.k {
+            run(1);
+            run(p.a);
+        }
+        for _ in 0..p.d {
+            run(p.wots_len());
+            run(p.hp);
+        }
+        blocks
+    }
+
     /// Runs the accept/reject cases shared by every parameter set against one known-good signature.
     pub(crate) fn assert_accepts_and_rejects(p: &SlhDsaParams, msg: &[u8], pk: &[u8], sig: &[u8]) {
         assert!(slh_verify(p, msg, sig, pk), "{}: valid signature rejected", p.name);
 
-        // A single flipped bit anywhere in the signature is rejected. Probe R, FORS, and the last
-        // hypertree layer.
-        for position in [0, p.n, p.n + p.k * (1 + p.a) * p.n / 2, sig.len() - 1] {
+        // One flipped bit in any n-byte block of the signature is rejected. Release builds flip a bit in
+        // every block; debug builds, where unoptimized SHAKE makes that slow, flip one in the first and
+        // last block of every run, which still covers every block type of every FORS tree and layer.
+        let blocks = signature_blocks(p);
+        assert_eq!(blocks.len() * p.n, sig.len(), "{}", p.name);
+        for (i, &(offset, edge)) in blocks.iter().enumerate() {
+            if cfg!(debug_assertions) && !edge {
+                continue;
+            }
+            let position = offset + i % p.n;
             let mut tampered = sig.to_vec();
-            tampered[position] ^= 0x01;
-            assert!(!slh_verify(p, msg, &tampered, pk), "{}: flipped signature bit {position} accepted", p.name);
+            tampered[position] ^= 1 << (i % 8);
+            assert!(!slh_verify(p, msg, &tampered, pk), "{}: flipped bit in signature byte {position} accepted", p.name);
         }
 
         let mut wrong_pk = pk.to_vec();
@@ -796,17 +824,32 @@ mod tests {
     fips205_cross_check!(test_fips205_sha2_256f, slh_dsa_sha2_256f, SLH_DSA_SHA2_256F);
     fips205_cross_check!(test_fips205_shake_256f, slh_dsa_shake_256f, SLH_DSA_SHAKE_256F);
 
-    #[test]
-    fn test_sp800_230_sha2_128_24_kaspa_pqv_vector() {
-        // Signed by an independent implementation (see the header of the fixture file).
-        let fixture = include_str!("test-data/slh_dsa_sha2_128_24_kaspa_pqv.txt");
+    /// Checks a signature from a fixture file holding `pk=`, `msg=` and `sig=` hex lines.
+    fn assert_fixture(p: &SlhDsaParams, fixture: &str) {
         let field = |name: &str| {
             let line = fixture.lines().find_map(|line| line.strip_prefix(name)).expect("fixture field");
             crate::hex::decode(line).expect("fixture hex")
         };
         let (pk, msg, sig) = (field("pk="), field("msg="), field("sig="));
-        assert_accepts_and_rejects(&SLH_DSA_SHA2_128_24, &msg, &pk, &sig);
+        assert_accepts_and_rejects(p, &msg, &pk, &sig);
     }
+
+    // Signatures produced by independent implementations; the header of each fixture file states its source.
+    macro_rules! sp800_230_ipd_vector {
+        ($test_name:ident, $params:expr, $file:literal) => {
+            #[test]
+            fn $test_name() {
+                assert_fixture(&$params, include_str!(concat!("test-data/", $file)));
+            }
+        };
+    }
+
+    sp800_230_ipd_vector!(test_sp800_230_sha2_128_24_kaspa_pqv_vector, SLH_DSA_SHA2_128_24, "slh_dsa_sha2_128_24_kaspa_pqv.txt");
+    sp800_230_ipd_vector!(test_sp800_230_shake_128_24_python_vector, SLH_DSA_SHAKE_128_24, "slh_dsa_shake_128_24_python.txt");
+    sp800_230_ipd_vector!(test_sp800_230_sha2_192_24_python_vector, SLH_DSA_SHA2_192_24, "slh_dsa_sha2_192_24_python.txt");
+    sp800_230_ipd_vector!(test_sp800_230_shake_192_24_python_vector, SLH_DSA_SHAKE_192_24, "slh_dsa_shake_192_24_python.txt");
+    sp800_230_ipd_vector!(test_sp800_230_sha2_256_24_python_vector, SLH_DSA_SHA2_256_24, "slh_dsa_sha2_256_24_python.txt");
+    sp800_230_ipd_vector!(test_sp800_230_shake_256_24_python_vector, SLH_DSA_SHAKE_256_24, "slh_dsa_shake_256_24_python.txt");
 
     /// Deterministic filler bytes for the test signer below.
     fn filler(label: &[u8], index: usize) -> [u8; MAX_N] {

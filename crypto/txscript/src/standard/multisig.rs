@@ -1,6 +1,7 @@
 use crate::opcodes::codes::{OpCheckMultiSig, OpCheckMultiSigECDSA, OpCheckMultiSigPq};
 use crate::pq_signatures::tags::PqSigTag;
 use crate::script_builder::{ScriptBuilder, ScriptBuilderError};
+use kaspa_consensus_core::mass::{GRAMS_PER_COMPUTE_BUDGET_UNIT, Gram, ScriptUnits};
 use std::borrow::Borrow;
 use thiserror::Error;
 
@@ -17,6 +18,8 @@ pub enum Error {
     EmptyKeys,
     #[error("public key length {0} is invalid, expected {1}")]
     InvalidPubKeyLength(usize, usize),
+    #[error("{0} required signatures exceed the per-input compute budget, which covers at most {1}")]
+    ExceedsComputeBudget(usize, u64),
 }
 pub fn multisig_redeem_script(pub_keys: impl Iterator<Item = impl Borrow<[u8; 32]>>, required: usize) -> Result<Vec<u8>, Error> {
     if pub_keys.size_hint().1.is_some_and(|upper| upper < required) {
@@ -75,6 +78,9 @@ pub fn multisig_redeem_script_ecdsa(pub_keys: impl Iterator<Item = impl Borrow<[
 ///
 /// It is spent by `<sig_1> ... <sig_required> <bitmap>`, where bit `i` of the little-endian bitmap of
 /// `ceil(N / 8)` bytes selects key `i + 1` and the signatures are ordered as the selected keys.
+///
+/// Returns an error if `required` checks at the tag's highest cost exceed the compute budget an input can
+/// commit to, since such a script could never be spent.
 pub fn multisig_redeem_script_pq(
     pub_keys: impl Iterator<Item = impl AsRef<[u8]>>,
     required: usize,
@@ -82,6 +88,10 @@ pub fn multisig_redeem_script_pq(
 ) -> Result<Vec<u8>, Error> {
     if pub_keys.size_hint().1.is_some_and(|upper| upper < required) {
         return Err(Error::ErrTooManyRequiredSigs);
+    }
+    let input_budget = ScriptUnits::from(Gram(u64::from(u16::MAX) * GRAMS_PER_COMPUTE_BUDGET_UNIT));
+    if tag.cost().0.saturating_mul(required as u64) > input_budget.0 {
+        return Err(Error::ExceedsComputeBudget(required, input_budget.0 / tag.cost().0));
     }
     let mut builder = ScriptBuilder::new();
     builder.add_i64(required as i64)?;
@@ -121,6 +131,7 @@ mod tests {
         pay_to_script_hash_script,
     };
     use core::str::FromStr;
+    use kaspa_consensus_core::mass::ComputeBudget;
     use kaspa_consensus_core::{
         hashing::{
             sighash::{SigHashReusedValuesUnsync, calc_ecdsa_signature_hash, calc_schnorr_signature_hash},
@@ -176,6 +187,17 @@ mod tests {
         assert_eq!(multisig_redeem_script_pq(empty::<[u8; 32]>(), 0, tag), Err(Error::EmptyKeys));
         assert_eq!(multisig_redeem_script_pq(iter::once(pk), 2, tag), Err(Error::ErrTooManyRequiredSigs));
         assert_eq!(multisig_redeem_script_pq(iter::once(&pk[1..]), 1, tag), Err(Error::InvalidPubKeyLength(31, 32)));
+
+        // Required signatures at the tag's cost must fit the per-input compute budget of u16::MAX units.
+        let costly = PqSigTag::SlhDsaShake192f;
+        let budget = ScriptUnits::from(ComputeBudget(u16::MAX));
+        let max_required = (budget.0 / costly.cost().0) as usize;
+        let keys = vec![vec![0x5a; costly.public_key_len()]; max_required + 1];
+        assert!(multisig_redeem_script_pq(keys.iter(), max_required, costly).is_ok());
+        assert_eq!(
+            multisig_redeem_script_pq(keys.iter(), max_required + 1, costly),
+            Err(Error::ExceedsComputeBudget(max_required + 1, max_required as u64))
+        );
 
         // The tag byte 0x01 is pushed minimally, by the small-integer opcode OP_1.
         let script = multisig_redeem_script_pq([pk, pk].into_iter(), 1, tag).unwrap();

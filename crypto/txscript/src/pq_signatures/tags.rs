@@ -1,3 +1,5 @@
+use std::ops::RangeInclusive;
+
 use kaspa_consensus_core::mass::{Gram, ScriptUnits};
 
 use crate::pq_signatures::{
@@ -98,10 +100,11 @@ impl PqSigTag {
         PqSigTag::Shrincs,
     ];
 
-    /// The SLH-DSA parameter set selected by this tag. For [`PqSigTag::Shrincs`], the parameter set of its
-    /// stateless component.
-    pub const fn params(&self) -> &'static SlhDsaParams {
-        match self {
+    /// The SLH-DSA parameter set this tag verifies, or `None` for [`PqSigTag::Shrincs`], whose signatures
+    /// are not plain SLH-DSA signatures (see [`PqSigTag::public_key_len`] and
+    /// [`PqSigTag::signature_len_range`] for its lengths).
+    pub const fn params(&self) -> Option<&'static SlhDsaParams> {
+        Some(match self {
             PqSigTag::SlhDsaSha2_128s => &slh_dsa::SLH_DSA_SHA2_128S,
             PqSigTag::SlhDsaShake128s => &slh_dsa::SLH_DSA_SHAKE_128S,
             PqSigTag::SlhDsaSha2_128f => &slh_dsa::SLH_DSA_SHA2_128F,
@@ -120,24 +123,33 @@ impl PqSigTag {
             PqSigTag::SlhDsaShake192_24 => &slh_dsa::SLH_DSA_SHAKE_192_24,
             PqSigTag::SlhDsaSha2_256_24 => &slh_dsa::SLH_DSA_SHA2_256_24,
             PqSigTag::SlhDsaShake256_24 => &slh_dsa::SLH_DSA_SHAKE_256_24,
-            PqSigTag::Shrincs => &slh_dsa::SHRINCS_STATELESS,
-        }
+            PqSigTag::Shrincs => return None,
+        })
     }
 
-    /// The public key length of this tag.
+    /// The public key length of this tag: 48 bytes for [`PqSigTag::Shrincs`].
     pub const fn public_key_len(&self) -> usize {
-        match self {
-            PqSigTag::Shrincs => shrincs::PUBLIC_KEY_LEN,
-            _ => self.params().public_key_len(),
+        match self.params() {
+            Some(params) => params.public_key_len(),
+            None => shrincs::PUBLIC_KEY_LEN,
         }
     }
 
-    /// The exact length a signature of this tag must have. SHRINCS signatures are variable-length, and
-    /// their first byte determines the length; an empty signature is measured against the stateless length.
+    /// The shortest and longest signature of this tag: 548 to 5,777 bytes for [`PqSigTag::Shrincs`], a
+    /// single length for every other tag.
+    pub const fn signature_len_range(&self) -> RangeInclusive<usize> {
+        match self.params() {
+            Some(params) => params.signature_len()..=params.signature_len(),
+            None => shrincs::STATEFUL_SIGNATURE_LEN_MIN..=shrincs::STATELESS_SIGNATURE_LEN,
+        }
+    }
+
+    /// The exact length `sig` must have. SHRINCS signatures are variable-length and their first byte
+    /// determines the length; an empty SHRINCS signature is measured against the stateless length.
     pub fn signature_len(&self, sig: &[u8]) -> usize {
-        match self {
-            PqSigTag::Shrincs => shrincs::signature_len(sig.first().copied().unwrap_or(shrincs::STATELESS_INDICATOR)),
-            _ => self.params().signature_len(),
+        match self.params() {
+            Some(params) => params.signature_len(),
+            None => shrincs::signature_len(sig.first().copied().unwrap_or(shrincs::STATELESS_INDICATOR)),
         }
     }
 
@@ -155,24 +167,25 @@ impl PqSigTag {
     /// Returns the cost (in script units) of one signature check with this tag. For [`PqSigTag::Shrincs`],
     /// whose path is not known until the signature is read, it is the higher of the two path costs.
     ///
-    /// Prices are in multiples of one Schnorr signature operation at 1000 grams: the measured mean
-    /// verification time relative to one Schnorr verification (`benches/pq_signatures.rs`), times 2,
-    /// rounded up. As for [`ZkTag::cost`](crate::zk_precompiles::tags::ZkTag::cost), they are fixed
-    /// amounts of compute rather than multiples of `mass_per_sig_op`, which prices the secp256k1
-    /// signature operations only.
+    /// Prices are in multiples of one Schnorr signature operation at 1000 grams: `ceil(2 * T / T_schnorr)`,
+    /// where `T` is the mean verification time with the tag and `T_schnorr` that of one Schnorr verification
+    /// (`secp256k1` `verify_schnorr`), both measured in one release run of `benches/pq_signatures.rs` on one
+    /// aarch64 device, with `T_schnorr = 44.56 us`. As for
+    /// [`ZkTag::cost`](crate::zk_precompiles::tags::ZkTag::cost), they are fixed amounts of compute rather
+    /// than multiples of `mass_per_sig_op`, which prices the secp256k1 signature operations only.
     ///
-    /// The margin covers signers who grind the randomizer `R` for messages whose WOTS+ digits are small,
+    /// The factor 2 covers signers who grind the randomizer `R` for messages whose WOTS+ digits are small,
     /// which makes the verifier walk longer hash chains than the mean an ordinary signature costs.
     /// For the 128s and 128f sets, `2^40` grinding work reaches about 1.6 times the mean verification
     /// time and no message reaches more than 1.78 to 1.88 times, so twice the mean bounds both.
     ///
-    /// SHRINCS was measured later, relative to SLH-DSA-SHA2-128s in the same run, and each path is priced at
-    /// that fraction of the SLH-DSA-SHA2-128s mean so the tags stay comparable. The draft gives 467 to 2792
-    /// SHA-256 compressions for a stateless verification, against a mean of about 1578 for random
-    /// signatures, so the worst case is 1.77 times the mean; the stateless time of a reference vector
-    /// needing 1682 compressions is scaled to that mean. A stateful verification takes 254 compressions plus
-    /// one per tree level, 255 to 509, with no signer-controlled variance beyond the leaf depth, so it is
-    /// measured at the deepest leaf, the 509-compression maximum.
+    /// SHRINCS was measured in a later run of the same bench, so each of its times is scaled by the ratio of
+    /// the SLH-DSA-SHA2-128s times of the two runs (738.6 us / 602.9 us) onto the baseline above:
+    /// - stateless: 463.3 us for a reference vector needing 1682 SHA-256 compressions, scaled to the mean of
+    ///   about 1578 for random signatures and onto the baseline, gives `T = 532.5 us` and 24. The draft's
+    ///   maximum of 2792 compressions is 1.77 times that mean.
+    /// - stateful: 139.4 us at leaf depth 255, which takes the draft's maximum of 509 compressions (254 plus
+    ///   one per tree level, with no other signer-controlled variance), gives `T = 170.8 us` and 8.
     pub fn cost(&self) -> ScriptUnits {
         Gram(1000 * self.schnorr_equivalents()).into()
     }
@@ -239,7 +252,7 @@ mod tests {
             if tag == PqSigTag::Shrincs {
                 name += "stateless";
             }
-            let params_name = tag.params().name.to_lowercase().replace(['-', '_'], "");
+            let params_name = tag.params().map_or("SHRINCS-Stateless", |params| params.name).to_lowercase().replace(['-', '_'], "");
             assert_eq!(name, params_name, "{tag:?}");
         }
     }
@@ -258,6 +271,8 @@ mod tests {
     fn shrincs_cost_depends_on_the_path() {
         let shrincs = PqSigTag::Shrincs;
         let stateless = shrincs.signature_cost(&[0xff]);
+        assert_eq!((shrincs.public_key_len(), shrincs.signature_len_range()), (48, 548..=5_777));
+        assert_eq!(PqSigTag::SlhDsaSha2_128s.signature_len_range(), 7_856..=7_856);
         for indicator in [0x00, 0x01, 0xfe] {
             assert_eq!(shrincs.signature_cost(&[indicator, 0]), Gram(1000 * SHRINCS_STATEFUL_SCHNORR_EQUIVALENTS).into());
         }

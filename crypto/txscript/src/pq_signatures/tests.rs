@@ -247,7 +247,7 @@ fn test_checksigpq_tag_errors() {
     // A small-integer opcode pushes the same single byte as a one-byte data push.
     let mut small_int_tag = ScriptBuilder::new();
     small_int_tag.add_data(&pk).unwrap().add_op(Op3).unwrap().add_op(OpCheckSigPq).unwrap();
-    assert_eq!(run(small_int_tag.drain()), Err(PqSignatureError::InvalidSignatureLength(7, TAG.params().signature_len()).into()));
+    assert_eq!(run(small_int_tag.drain()), Err(PqSignatureError::InvalidSignatureLength(7, TAG.signature_len(&[])).into()));
 }
 
 #[test]
@@ -271,7 +271,7 @@ fn test_checksigpq_malformed_inputs() {
         tx.tx.inputs[0].signature_script = sig_push(&malformed);
         assert_eq!(
             execute_input(&tx, pq_flags(), ScriptUnits(u64::MAX)),
-            Err(PqSignatureError::InvalidSignatureLength(body_len, TAG.params().signature_len()).into())
+            Err(PqSignatureError::InvalidSignatureLength(body_len, TAG.signature_len(&[])).into())
         );
     }
 
@@ -597,16 +597,35 @@ fn test_multisig_pq_script_units_upper_bound() {
     };
     let max = ScriptUnits(MAX_PUB_KEYS_PER_MUTLTISIG as u64 * PqSigTag::max_cost().0);
 
-    // One check per key, signed or not, for every tag.
+    // One check per required signature, for every tag.
     for tag in PqSigTag::ALL {
         let pk = vec![0u8; tag.public_key_len()];
-        for (required, num_keys) in [(2, 3), (3, 5), (1, 17)] {
+        for (required, num_keys) in [(2, 3), (3, 5), (1, 16), (1, 17), (0, 2), (4, 4)] {
             let redeem_script = multisig_redeem_script_pq(std::iter::repeat_n(&pk, num_keys), required, tag).unwrap();
             let spk = pay_to_script_hash_script(&redeem_script);
             let sig_script = pay_to_script_hash_signature_script(redeem_script, vec![]).unwrap();
-            assert_eq!(estimate(&spk, &sig_script), ScriptUnits(num_keys as u64 * tag.cost().0), "{tag:?} {required}-of-{num_keys}");
+            assert_eq!(estimate(&spk, &sig_script), ScriptUnits(required as u64 * tag.cost().0), "{tag:?} {required}-of-{num_keys}");
         }
     }
+
+    // When M cannot be read, one check per key: M is not a push, a key slot is not a push, M exceeds N, or
+    // the script starts at the keys.
+    let two_keys = |prefix: &[u8], second_key: &[u8]| {
+        let mut builder = ScriptBuilder::new();
+        builder.script_mut().extend_from_slice(prefix);
+        builder.add_data(&pk).unwrap();
+        builder.script_mut().extend_from_slice(second_key);
+        builder.add_op(Op2).unwrap().add_data(&[TAG as u8]).unwrap().add_op(OpCheckMultiSigPq).unwrap();
+        builder.drain()
+    };
+    let pushed_key = ScriptBuilder::new().add_data(&pk).unwrap().drain();
+    for script in
+        [two_keys(&[OpDup], &pushed_key), two_keys(&[Op1], &[OpDup]), two_keys(&[Op3], &pushed_key), two_keys(&[], &pushed_key)]
+    {
+        let spk = ScriptPublicKey::new(0, script.into());
+        assert_eq!(estimate(&spk, &[]), ScriptUnits(2 * TAG.cost().0));
+    }
+    assert_eq!(estimate(&ScriptPublicKey::new(0, two_keys(&[Op1], &pushed_key).into()), &[]), TAG.cost());
 
     // The verify variant and a zero key count.
     let spk = ScriptPublicKey::new(0, vec![Op2, Op3, OpCheckMultiSigPqVerify, OpFalse, Op3, OpCheckMultiSigPq].into());
@@ -630,7 +649,7 @@ fn test_multisig_pq_script_units_upper_bound() {
     let spk = pay_to_script_hash_script(&redeem_script);
     let sig_script = pay_to_script_hash_signature_script(redeem_script, vec![]).unwrap();
     let base = estimate_script_units_upper_bound::<PopulatedTransaction, SigHashReusedValuesUnsync>(&sig_script, &spk, 100_000);
-    for (enabled, expected) in [(false, base), (true, base.saturating_add(ScriptUnits(3 * TAG.cost().0)))] {
+    for (enabled, expected) in [(false, base), (true, base.saturating_add(ScriptUnits(2 * TAG.cost().0)))] {
         let flags = EngineFlags { sigop_script_units: ScriptUnits(100_000), pq_signatures_enabled: enabled };
         assert_eq!(
             estimate_script_units_upper_bound_with_flags::<PopulatedTransaction, SigHashReusedValuesUnsync>(&sig_script, &spk, flags),

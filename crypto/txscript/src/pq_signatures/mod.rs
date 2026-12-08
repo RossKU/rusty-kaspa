@@ -46,9 +46,9 @@ pub(crate) fn verify_pq_signature(tag: PqSigTag, pub_key: &[u8], sig: &[u8], msg
     if sig.len() != sig_len {
         return Err(PqSignatureError::InvalidSignatureLength(sig.len(), sig_len).into());
     }
-    match tag {
-        PqSigTag::Shrincs => Ok(shrincs::shrincs_verify(msg_hash, sig, pub_key)),
-        _ => Ok(slh_dsa::slh_verify(tag.params(), msg_hash, sig, pub_key)),
+    match tag.params() {
+        Some(params) => Ok(slh_dsa::slh_verify(params, msg_hash, sig, pub_key)),
+        None => Ok(shrincs::shrincs_verify(msg_hash, sig, pub_key)),
     }
 }
 

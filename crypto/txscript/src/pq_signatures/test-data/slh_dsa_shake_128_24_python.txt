@@ -1,6 +1,7 @@
-# SLH-DSA-SHAKE-128-24 (NIST SP 800-230 ipd) signature produced by an independent Python implementation of
-# FIPS 205 key generation and deterministic signing (Algorithms 18, 19 and 22, opt_rand = PK.seed),
-# with the SP 800-230 ipd parameters, and accepted by a separate Python FIPS 205 verifier.
+# SLH-DSA-SHAKE-128-24 (NIST SP 800-230 ipd) signature produced by slh_sign.py, a Python implementation of FIPS 205
+# key generation and deterministic signing (Algorithms 18, 19 and 22, opt_rand = PK.seed). It was written
+# separately from the Rust verifier, with its own hash code, but from the same parameter table. The parameter
+# values were checked against Table 1 of SP 800-230 ipd.
 # SK.seed = 10..1f, SK.prf = 40..4f, PK.seed = 70..7f (consecutive bytes).
 # Pure SLH-DSA with an empty context string.
 pk=707172737475767778797a7b7c7d7e7f31c5d93aaf5fd6459ada7dd5df6347bc

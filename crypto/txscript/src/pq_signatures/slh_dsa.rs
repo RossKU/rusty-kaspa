@@ -858,7 +858,7 @@ mod tests {
         crate::hex::decode(line).expect("fixture hex")
     }
 
-    // Signatures produced by independent implementations; the header of each fixture file states its source.
+    // Signatures produced by other implementations; the header of each fixture file states its source.
     macro_rules! sp800_230_ipd_vector {
         ($test_name:ident, $params:expr, $file:literal) => {
             #[test]

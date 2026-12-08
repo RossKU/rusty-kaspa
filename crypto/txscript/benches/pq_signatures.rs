@@ -35,8 +35,8 @@ fn fixture(tag: PqSigTag, rng: &mut StdRng) -> (Vec<u8>, Vec<u8>) {
         PqSigTag::SlhDsaSha2_256f => fips205_signature!(slh_dsa_sha2_256f),
         PqSigTag::SlhDsaShake256f => fips205_signature!(slh_dsa_shake_256f),
         _ => {
-            let mut pk = vec![0u8; tag.params().public_key_len()];
-            let mut sig = vec![0u8; tag.params().signature_len()];
+            let mut pk = vec![0u8; tag.public_key_len()];
+            let mut sig = vec![0u8; tag.signature_len(&[])];
             rng.fill_bytes(&mut pk);
             rng.fill_bytes(&mut sig);
             (pk, sig)
@@ -57,12 +57,12 @@ fn benchmark_pq_signatures(c: &mut Criterion) {
     let (xonly, _) = keypair.x_only_public_key();
     group.bench_function("schnorr", |b| b.iter(|| secp.verify_schnorr(black_box(&schnorr_sig), &msg, &xonly).unwrap()));
 
-    for tag in PqSigTag::ALL.into_iter().filter(|tag| *tag != PqSigTag::Shrincs) {
+    for (tag, params) in PqSigTag::ALL.into_iter().filter_map(|tag| Some((tag, tag.params()?))) {
         let (pk, sig) = fixture(tag, &mut rng);
         let expected = (tag as u8) < 0x10;
-        assert_eq!(slh_verify(tag.params(), &MSG, &sig, &pk), expected, "{}", tag.params().name);
-        group.bench_function(format!("{:#04x} {}", tag as u8, tag.params().name), |b| {
-            b.iter(|| slh_verify(tag.params(), black_box(&MSG), black_box(&sig), black_box(&pk)))
+        assert_eq!(slh_verify(params, &MSG, &sig, &pk), expected, "{}", params.name);
+        group.bench_function(format!("{:#04x} {}", tag as u8, params.name), |b| {
+            b.iter(|| slh_verify(params, black_box(&MSG), black_box(&sig), black_box(&pk)))
         });
     }
 

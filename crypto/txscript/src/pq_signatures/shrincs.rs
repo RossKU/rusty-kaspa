@@ -352,6 +352,28 @@ mod tests {
         eprintln!("{path}: {} vectors verified", vectors.len());
     }
 
+    /// Stateful signatures that break exactly one rule, the leaf index range or the WOTS+C constant sum, and
+    /// controls that break none; the header of the file states how they were made.
+    #[test]
+    fn test_single_rule_violations() {
+        let fixture = include_str!("test-data/shrincs_single_rule_violations.txt");
+        let mut counts = std::collections::BTreeMap::new();
+        let mut accepted = Vec::new();
+        for line in fixture.lines().filter(|line| !line.starts_with('#') && !line.is_empty()) {
+            let fields: Vec<&str> = line.split(' ').collect();
+            let [kind, pk, msg, sig] = fields[..] else { panic!("malformed line: {line}") };
+            let hex = |field: &str| crate::hex::decode(field).expect("fixture hex");
+            let (pk, msg, sig) = (hex(pk), hex(msg), hex(sig));
+            assert_ne!(sig[0], STATELESS_INDICATOR);
+            *counts.entry(kind).or_insert(0) += 1;
+            if shrincs_verify(&msg, &sig, &pk) != (kind == "control") {
+                accepted.push(format!("{kind} at depth {}", STATELESS_INDICATOR - sig[0]));
+            }
+        }
+        assert!(accepted.is_empty(), "{} verdicts differ from the reference: {accepted:?}", accepted.len());
+        assert_eq!(counts, [("control", 7), ("range-only", 14), ("sum-only", 7)].into_iter().collect());
+    }
+
     #[test]
     fn test_wrong_leaf_index_is_rejected() {
         for vector in vectors().iter().filter(|v| v.state_ctr.is_some()) {

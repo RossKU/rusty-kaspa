@@ -434,9 +434,11 @@ fn get_zk_script_units_upper_bound_by_opcodes<T: VerifiableTransaction, Reused: 
 ///
 /// The tag is read from the opcode directly preceding each signature check when it is a data push or a
 /// small-integer opcode; otherwise the highest cost among supported tags is assumed. `OpCheckMultiSigPq`
-/// and `OpCheckMultiSigPqVerify` are charged one check per public key, with the key count read from the
-/// opcode before the tag; if either cannot be read, `MAX_PUB_KEYS_PER_MUTLTISIG` checks at the highest
-/// cost are assumed.
+/// and `OpCheckMultiSigPqVerify` check exactly `M` signatures, so they are charged `M` checks when the
+/// script reads `M <pub_key_1> ... <pub_key_N> N <tag> OpCheckMultiSigPq` with every item a push; if `M`
+/// cannot be read they are charged one check per public key, with the key count `N` read from the opcode
+/// before the tag, and if `N` or the tag cannot be read, `MAX_PUB_KEYS_PER_MUTLTISIG` checks at the
+/// highest cost.
 pub fn get_pq_sig_script_units_upper_bound<T: VerifiableTransaction, Reused: SigHashReusedValues>(
     signature_script: &[u8],
     prev_script_public_key: &ScriptPublicKey,
@@ -487,7 +489,17 @@ fn get_pq_sig_script_units_upper_bound_by_opcodes<T: VerifiableTransaction, Reus
                     codes::OpCheckSigPq | codes::OpCheckSigPqVerify => tag_cost(preceding(i, 1)).unwrap_or_else(PqSigTag::max_cost),
                     codes::OpCheckMultiSigPq | codes::OpCheckMultiSigPqVerify => {
                         match (num_keys(preceding(i, 2)), tag_cost(preceding(i, 1))) {
-                            (Some(count), Some(cost)) => ScriptUnits(cost.0.saturating_mul(count)),
+                            (Some(count), Some(cost)) => {
+                                // M is the item below the N keys. Every opcode from M to the tag pushes one item
+                                // (or fails the script), so with all of them pushes M is the count on the stack.
+                                let keys_are_pushes =
+                                    (3..count as usize + 3).all(|back| preceding(i, back).is_some_and(|op| op.is_push_opcode()));
+                                let required = keys_are_pushes
+                                    .then(|| num_keys(preceding(i, count as usize + 3)))
+                                    .flatten()
+                                    .filter(|&required| required <= count);
+                                ScriptUnits(cost.0.saturating_mul(required.unwrap_or(count)))
+                            }
                             _ => ScriptUnits(PqSigTag::max_cost().0.saturating_mul(MAX_PUB_KEYS_PER_MUTLTISIG as u64)),
                         }
                     }
@@ -1049,7 +1061,9 @@ impl<'a, T: VerifiableTransaction, Reused: SigHashReusedValues> TxScriptEngine<'
     /// The bitmap is exactly `ceil(N / 8)` bytes; bit `i` (little-endian) selects key `i + 1`, no bit at or
     /// above `N` is set, and exactly `M` bits are set. Signature `j` is checked against the key of the
     /// `j`-th set bit only, so no signature is tried against more than one key. As for `OpCheckMultiSig`,
-    /// all-empty signatures push false and any other failure is `NullFail`.
+    /// all-empty signatures push false, and an empty signature next to a non-empty one or a signature that
+    /// does not verify is `NullFail`. Malformed counts, tags, bitmaps, hash types and key or signature
+    /// lengths are their own errors.
     fn op_check_multisig_pq(&mut self) -> Result<(), TxScriptError> {
         let tag = parse_pq_tag(&mut self.dstack)?;
         let [num_keys]: [i32; 1] = self.dstack.pop_items()?;

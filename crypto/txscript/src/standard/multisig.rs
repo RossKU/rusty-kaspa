@@ -1,4 +1,5 @@
-use crate::opcodes::codes::{OpCheckMultiSig, OpCheckMultiSigECDSA};
+use crate::opcodes::codes::{OpCheckMultiSig, OpCheckMultiSigECDSA, OpCheckMultiSigPq};
+use crate::pq_signatures::tags::PqSigTag;
 use crate::script_builder::{ScriptBuilder, ScriptBuilderError};
 use std::borrow::Borrow;
 use thiserror::Error;
@@ -14,6 +15,8 @@ pub enum Error {
     ScriptBuilderError(#[from] ScriptBuilderError),
     #[error("provided public keys should not be empty")]
     EmptyKeys,
+    #[error("public key length {0} is invalid, expected {1}")]
+    InvalidPubKeyLength(usize, usize),
 }
 pub fn multisig_redeem_script(pub_keys: impl Iterator<Item = impl Borrow<[u8; 32]>>, required: usize) -> Result<Vec<u8>, Error> {
     if pub_keys.size_hint().1.is_some_and(|upper| upper < required) {
@@ -67,10 +70,56 @@ pub fn multisig_redeem_script_ecdsa(pub_keys: impl Iterator<Item = impl Borrow<[
     Ok(builder.drain())
 }
 
+/// Builds an `OpCheckMultiSigPq` redeem script, `required <pub_key_1> ... <pub_key_N> N <tag> OpCheckMultiSigPq`,
+/// for public keys of the parameter set selected by `tag`.
+///
+/// It is spent by `<sig_1> ... <sig_required> <bitmap>`, where bit `i` of the little-endian bitmap of
+/// `ceil(N / 8)` bytes selects key `i + 1` and the signatures are ordered as the selected keys.
+pub fn multisig_redeem_script_pq(
+    pub_keys: impl Iterator<Item = impl AsRef<[u8]>>,
+    required: usize,
+    tag: PqSigTag,
+) -> Result<Vec<u8>, Error> {
+    if pub_keys.size_hint().1.is_some_and(|upper| upper < required) {
+        return Err(Error::ErrTooManyRequiredSigs);
+    }
+    let mut builder = ScriptBuilder::new();
+    builder.add_i64(required as i64)?;
+
+    let pub_key_len = tag.params().public_key_len();
+    let mut count = 0i64;
+    for pub_key in pub_keys {
+        let pub_key = pub_key.as_ref();
+        if pub_key.len() != pub_key_len {
+            return Err(Error::InvalidPubKeyLength(pub_key.len(), pub_key_len));
+        }
+        count += 1;
+        builder.add_data(pub_key)?;
+    }
+
+    if (count as usize) < required {
+        return Err(Error::ErrTooManyRequiredSigs);
+    }
+    if count == 0 {
+        return Err(Error::EmptyKeys);
+    }
+
+    builder.add_i64(count)?;
+    builder.add_data(&[tag as u8])?;
+    builder.add_op(OpCheckMultiSigPq)?;
+
+    Ok(builder.drain())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{EngineContext, TxScriptEngine, caches::Cache, opcodes::codes::OpData65, pay_to_script_hash_script};
+    use crate::{
+        EngineContext, TxScriptEngine,
+        caches::Cache,
+        opcodes::codes::{Op2, OpData32, OpData65, OpTrue},
+        pay_to_script_hash_script,
+    };
     use core::str::FromStr;
     use kaspa_consensus_core::{
         hashing::{
@@ -118,6 +167,20 @@ mod tests {
     fn test_empty_keys() {
         let result = multisig_redeem_script(empty::<[u8; 32]>(), 0);
         assert_eq!(result, Err(Error::EmptyKeys));
+    }
+
+    #[test]
+    fn test_pq_redeem_script() {
+        let tag = PqSigTag::SlhDsaSha2_128s;
+        let pk = [0x5a; 32];
+        assert_eq!(multisig_redeem_script_pq(empty::<[u8; 32]>(), 0, tag), Err(Error::EmptyKeys));
+        assert_eq!(multisig_redeem_script_pq(iter::once(pk), 2, tag), Err(Error::ErrTooManyRequiredSigs));
+        assert_eq!(multisig_redeem_script_pq(iter::once(&pk[1..]), 1, tag), Err(Error::InvalidPubKeyLength(31, 32)));
+
+        // The tag byte 0x01 is pushed minimally, by the small-integer opcode OP_1.
+        let script = multisig_redeem_script_pq([pk, pk].into_iter(), 1, tag).unwrap();
+        let expected = [&[OpTrue, OpData32][..], &pk, &[OpData32], &pk, &[Op2, OpTrue, OpCheckMultiSigPq]].concat();
+        assert_eq!(script, expected);
     }
 
     fn check_multisig_scenario(inputs: Vec<Input>, required: usize, is_ok: bool, is_ecdsa: bool) {

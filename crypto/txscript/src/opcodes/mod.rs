@@ -1507,8 +1507,27 @@ opcode_list! {
         }
     }
 
-    opcode OpUnknown221<0xdd, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
-    opcode OpUnknown222<0xde, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
+    // Post-quantum multisig. Stack: <sig_1> ... <sig_M> <bitmap> <M> <pubkey_1> ... <pubkey_N> <N> <tag>, where
+    // the bitmap selects the M signing keys, so each signature is checked against exactly one key.
+    opcode OpCheckMultiSigPq<0xdd, 1>(self, vm) {
+        if !vm.flags.pq_signatures_enabled {
+            return Err(TxScriptError::InvalidOpcode(format!("{self:?}")));
+        }
+        vm.op_check_multisig_pq()
+    }
+
+    opcode OpCheckMultiSigPqVerify<0xde, 1>(self, vm) {
+        if !vm.flags.pq_signatures_enabled {
+            return Err(TxScriptError::InvalidOpcode(format!("{self:?}")));
+        }
+        OpCheckMultiSigPq{data: self.data.clone()}.execute(vm)?;
+        let [valid]: [bool; 1] = vm.dstack.pop_items()?;
+        match valid {
+            true => Ok(()),
+            false => Err(TxScriptError::VerifyError)
+        }
+    }
+
     opcode OpUnknown223<0xdf, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpUnknown224<0xe0, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpUnknown225<0xe1, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
@@ -1678,8 +1697,6 @@ mod test {
     fn test_opcode_invalid() {
         let tests: Vec<Box<dyn OpCodeImplementation<PopulatedTransaction, SigHashReusedValuesUnsync>>> = vec![
             opcodes::OpUnknown202::empty().expect("Should accept empty"),
-            opcodes::OpUnknown221::empty().expect("Should accept empty"),
-            opcodes::OpUnknown222::empty().expect("Should accept empty"),
             opcodes::OpUnknown223::empty().expect("Should accept empty"),
             opcodes::OpUnknown224::empty().expect("Should accept empty"),
             opcodes::OpUnknown225::empty().expect("Should accept empty"),

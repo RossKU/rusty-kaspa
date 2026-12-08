@@ -41,7 +41,9 @@ use crate::caches::Cache;
 use crate::covenants::CovenantsContext;
 use crate::data_stack::{Stack, StackEntry};
 use crate::opcodes::{OpCodeImplementation, deserialize_next_opcode};
-use crate::pq_signatures::{compute_pq_sig_cost, tags::PqSigTag, verify_pq_signature};
+use crate::pq_signatures::{
+    compute_pq_sig_cost, error::PqSignatureError, parse_tag as parse_pq_tag, tags::PqSigTag, verify_pq_signature,
+};
 use crate::zk_precompiles::compute_zk_cost;
 use crate::zk_precompiles::tags::ZkTag;
 use itertools::Itertools;
@@ -123,8 +125,8 @@ enum ScriptSource<'a, T: VerifiableTransaction> {
 #[derive(Copy, Clone)]
 pub struct EngineFlags {
     pub sigop_script_units: ScriptUnits,
-    /// Enables `OpCheckSigPq` and `OpCheckSigPqVerify`. When disabled, their opcode bytes behave as
-    /// unassigned opcodes.
+    /// Enables `OpCheckSigPq`, `OpCheckSigPqVerify`, `OpCheckMultiSigPq` and `OpCheckMultiSigPqVerify`.
+    /// When disabled, their opcode bytes behave as unassigned opcodes.
     pub pq_signatures_enabled: bool,
 }
 
@@ -427,11 +429,14 @@ fn get_zk_script_units_upper_bound_by_opcodes<T: VerifiableTransaction, Reused: 
     zk_units
 }
 
-/// Calculates an upper bound of the script units consumed by `OpCheckSigPq` and `OpCheckSigPqVerify`
-/// in a script without executing it.
+/// Calculates an upper bound of the script units consumed by the post-quantum signature opcodes in a
+/// script without executing it.
 ///
 /// The tag is read from the opcode directly preceding each signature check when it is a data push or a
-/// small-integer opcode; otherwise the highest cost among supported tags is assumed.
+/// small-integer opcode; otherwise the highest cost among supported tags is assumed. `OpCheckMultiSigPq`
+/// and `OpCheckMultiSigPqVerify` are charged one check per public key, with the key count read from the
+/// opcode before the tag; if either cannot be read, `MAX_PUB_KEYS_PER_MUTLTISIG` checks at the highest
+/// cost are assumed.
 pub fn get_pq_sig_script_units_upper_bound<T: VerifiableTransaction, Reused: SigHashReusedValues>(
     signature_script: &[u8],
     prev_script_public_key: &ScriptPublicKey,
@@ -458,29 +463,59 @@ pub fn get_pq_sig_script_units_upper_bound<T: VerifiableTransaction, Reused: Sig
 fn get_pq_sig_script_units_upper_bound_by_opcodes<T: VerifiableTransaction, Reused: SigHashReusedValues>(
     opcodes: &[Result<DynOpcodeImplementation<T, Reused>, TxScriptError>],
 ) -> ScriptUnits {
-    let mut units = ScriptUnits(0);
+    // The opcode `back` positions before index `i`; earlier opcodes parsed successfully.
+    let preceding = |i: usize, back: usize| i.checked_sub(back).map(|prev| opcodes[prev].as_ref().expect("checked above"));
+    let tag_cost = |op: Option<&DynOpcodeImplementation<T, Reused>>| match op {
+        Some(op) if (codes::OpTrue..=codes::Op16).contains(&op.value()) => Some(compute_pq_sig_cost(op.value() - codes::OpTrue + 1)),
+        Some(op) if op.is_push_opcode() => op.get_data().first().copied().map(compute_pq_sig_cost),
+        _ => None,
+    };
+    let num_keys = |op: Option<&DynOpcodeImplementation<T, Reused>>| match op {
+        Some(op) if (codes::Op1..=codes::Op16).contains(&op.value()) => Some(u64::from(op.value() - codes::Op1 + 1)),
+        Some(op) if op.value() <= codes::OpPushData4 => deserialize_i64(op.get_data())
+            .ok()
+            .filter(|count| (0..=MAX_PUB_KEYS_PER_MUTLTISIG as i64).contains(count))
+            .map(|count| count as u64),
+        _ => None,
+    };
 
+    let mut units = ScriptUnits(0);
     for (i, op) in opcodes.iter().enumerate() {
         match op {
             Ok(op) => {
-                if op.value() == codes::OpCheckSigPq || op.value() == codes::OpCheckSigPqVerify {
-                    let cost = match i.checked_sub(1).map(|prev| opcodes[prev].as_ref().expect("checked above")) {
-                        Some(prev) if (codes::OpTrue..=codes::Op16).contains(&prev.value()) => {
-                            compute_pq_sig_cost(prev.value() - codes::OpTrue + 1)
+                let cost = match op.value() {
+                    codes::OpCheckSigPq | codes::OpCheckSigPqVerify => tag_cost(preceding(i, 1)).unwrap_or_else(PqSigTag::max_cost),
+                    codes::OpCheckMultiSigPq | codes::OpCheckMultiSigPqVerify => {
+                        match (num_keys(preceding(i, 2)), tag_cost(preceding(i, 1))) {
+                            (Some(count), Some(cost)) => ScriptUnits(cost.0.saturating_mul(count)),
+                            _ => ScriptUnits(PqSigTag::max_cost().0.saturating_mul(MAX_PUB_KEYS_PER_MUTLTISIG as u64)),
                         }
-                        Some(prev) if prev.is_push_opcode() => {
-                            prev.get_data().first().copied().map_or_else(PqSigTag::max_cost, compute_pq_sig_cost)
-                        }
-                        _ => PqSigTag::max_cost(),
-                    };
-                    units = units.saturating_add(cost);
-                }
+                    }
+                    _ => continue,
+                };
+                units = units.saturating_add(cost);
             }
             Err(_) => return units, // If there's an error in parsing an opcode, the script won't consume any more cost from this point.
         }
     }
 
     units
+}
+
+/// Returns the indices of the keys selected by an `OpCheckMultiSigPq` bitmap, in ascending order, if the
+/// bitmap is canonical for `num_keys` keys and `num_sigs` signatures.
+fn multisig_pq_signers(bitmap: &[u8], num_keys: usize, num_sigs: usize) -> Result<Vec<usize>, TxScriptError> {
+    if bitmap.len() != num_keys.div_ceil(8) {
+        return Err(PqSignatureError::InvalidMultiSigBitmapLength(bitmap.len(), num_keys.div_ceil(8)).into());
+    }
+    let signers: Vec<usize> = (0..bitmap.len() * 8).filter(|&i| bitmap[i / 8] & (1 << (i % 8)) != 0).collect();
+    if let Some(&key_idx) = signers.iter().find(|&&key_idx| key_idx >= num_keys) {
+        return Err(PqSignatureError::MultiSigBitmapKeyOutOfRange(key_idx, num_keys).into());
+    }
+    if signers.len() != num_sigs {
+        return Err(PqSignatureError::MultiSigBitmapSignerCount(signers.len(), num_sigs).into());
+    }
+    Ok(signers)
 }
 
 fn get_sig_op_count_by_opcodes<T: VerifiableTransaction, Reused: SigHashReusedValues>(
@@ -998,6 +1033,73 @@ impl<'a, T: VerifiableTransaction, Reused: SigHashReusedValues> TxScriptEngine<'
             }
             _ => Err(TxScriptError::NotATransactionInput),
         }
+    }
+
+    /// `OpCheckMultiSigPq`. Stack, top first: tag, key count `N`, the `N` public keys, signature count `M`,
+    /// a bitmap of the signing keys, and the `M` signatures.
+    ///
+    /// The bitmap is exactly `ceil(N / 8)` bytes; bit `i` (little-endian) selects key `i + 1`, no bit at or
+    /// above `N` is set, and exactly `M` bits are set. Signature `j` is checked against the key of the
+    /// `j`-th set bit only, so no signature is tried against more than one key. As for `OpCheckMultiSig`,
+    /// all-empty signatures push false and any other failure is `NullFail`.
+    fn op_check_multisig_pq(&mut self) -> Result<(), TxScriptError> {
+        let tag = parse_pq_tag(&mut self.dstack)?;
+        let [num_keys]: [i32; 1] = self.dstack.pop_items()?;
+        if num_keys < 0 {
+            return Err(TxScriptError::InvalidPubKeyCount(format!("number of pubkeys {num_keys} is negative")));
+        } else if num_keys > MAX_PUB_KEYS_PER_MUTLTISIG {
+            return Err(TxScriptError::InvalidPubKeyCount(format!("too many pubkeys {num_keys} > {MAX_PUB_KEYS_PER_MUTLTISIG}")));
+        }
+        let num_keys_usize = num_keys as usize;
+
+        self.num_ops += num_keys;
+        if self.num_ops > MAX_OPS_PER_SCRIPT {
+            return Err(TxScriptError::TooManyOperations(MAX_OPS_PER_SCRIPT));
+        }
+
+        let pub_keys = match self.dstack.len() >= num_keys_usize {
+            true => self.dstack.split_off(self.dstack.len() - num_keys_usize),
+            false => return Err(TxScriptError::InvalidStackOperation(num_keys_usize, self.dstack.len())),
+        };
+        let pub_key_len = tag.params().public_key_len();
+        if let Some(pub_key) = pub_keys.iter().find(|pub_key| pub_key.len() != pub_key_len) {
+            return Err(PqSignatureError::InvalidPublicKeyLength(pub_key.len(), pub_key_len).into());
+        }
+
+        let [num_sigs]: [i32; 1] = self.dstack.pop_items()?;
+        if num_sigs < 0 {
+            return Err(TxScriptError::InvalidSignatureCount(format!("number of signatures {num_sigs} is negative")));
+        } else if num_sigs > num_keys {
+            return Err(TxScriptError::InvalidSignatureCount(format!("more signatures than pubkeys {num_sigs} > {num_keys}")));
+        }
+        let num_sigs = num_sigs as usize;
+
+        let [bitmap] = self.dstack.pop_raw()?;
+        let signers = multisig_pq_signers(&bitmap, num_keys_usize, num_sigs)?;
+
+        let signatures = match self.dstack.len() >= num_sigs {
+            true => self.dstack.split_off(self.dstack.len() - num_sigs),
+            false => return Err(TxScriptError::InvalidStackOperation(num_sigs, self.dstack.len())),
+        };
+
+        // An empty signature fails without a check; with any non-empty signature present that is NullFail.
+        let empty = signatures.iter().filter(|signature| signature.is_empty()).count();
+        if empty > 0 {
+            if empty < num_sigs {
+                return Err(TxScriptError::NullFail);
+            }
+            return self.dstack.push_item(false);
+        }
+
+        for (signature, key_idx) in signatures.iter().zip(signers) {
+            let (&typ, signature) = signature.split_last().expect("checked that is not empty");
+            let hash_type = SigHashType::from_u8(typ).map_err(|_| TxScriptError::InvalidSigHashType(typ))?;
+            if !self.check_pq_signature(tag, hash_type, pub_keys[key_idx].as_slice(), signature)? {
+                return Err(TxScriptError::NullFail);
+            }
+        }
+
+        self.dstack.push_item(true)
     }
 
     fn check_ecdsa_signature(&mut self, hash_type: SigHashType, key: &[u8], sig: &[u8]) -> Result<bool, TxScriptError> {

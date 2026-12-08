@@ -12,4 +12,10 @@ pub enum PqSignatureError {
     InvalidPublicKeyLength(usize, usize),
     #[error("signature length {0} is invalid, expected {1}")]
     InvalidSignatureLength(usize, usize),
+    #[error("multisig bitmap length {0} is invalid, expected {1}")]
+    InvalidMultiSigBitmapLength(usize, usize),
+    #[error("multisig bitmap selects key index {0}, but there are {1} keys")]
+    MultiSigBitmapKeyOutOfRange(usize, usize),
+    #[error("multisig bitmap selects {0} keys for {1} signatures")]
+    MultiSigBitmapSignerCount(usize, usize),
 }

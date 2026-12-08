@@ -14,19 +14,21 @@ use kaspa_consensus_core::{
 use kaspa_txscript_errors::TxScriptError;
 
 use crate::{
-    EngineCtx, EngineFlags, TxScriptEngine,
+    EngineCtx, EngineFlags, MAX_PUB_KEYS_PER_MUTLTISIG, TxScriptEngine,
     caches::Cache,
     covenants::CovenantsContext,
     estimate_script_units_upper_bound, estimate_script_units_upper_bound_with_flags, get_pq_sig_script_units_upper_bound,
     get_sig_op_count, get_sig_op_count_with_flags,
     opcodes::codes::{
-        Op1, Op2, Op3, OpAdd, OpCheckSigPq, OpCheckSigPqVerify, OpData1, OpDup, OpEndIf, OpFalse, OpIf, OpNot, OpNumEqual, OpSwap,
-        OpTrue,
+        Op1, Op2, Op3, OpAdd, OpCheckMultiSigPq, OpCheckMultiSigPqVerify, OpCheckSigPq, OpCheckSigPqVerify, OpData1, OpDup, OpEndIf,
+        OpFalse, OpIf, OpNot, OpNumEqual, OpSwap, OpTrue,
     },
     pay_to_script_hash_script, pay_to_script_hash_signature_script,
     pq_signatures::{compute_pq_sig_cost, error::PqSignatureError, tags::PqSigTag},
     script_builder::ScriptBuilder,
+    standard::multisig_redeem_script_pq,
 };
+use itertools::Itertools;
 
 /// Tag 0x03, SLH-DSA-SHA2-128f: the fastest FIPS 205 set to sign, which keeps these tests quick in debug builds.
 const TAG: PqSigTag = PqSigTag::SlhDsaSha2_128f;
@@ -388,4 +390,251 @@ fn test_get_sig_op_count_with_pq_signatures() {
         Err(TxScriptError::InvalidOpcode("Opcode<0xdb>{ data:[] }".to_string()))
     );
     assert_eq!(get_sig_op_count_with_flags(&tx, 0, &covenants_ctx, None, pq_flags()), Ok(0));
+}
+
+/// The canonical `OpCheckMultiSigPq` bitmap selecting `signers` (zero-based key indices) out of `num_keys`.
+fn multisig_bitmap(num_keys: usize, signers: &[usize]) -> Vec<u8> {
+    let mut bitmap = vec![0u8; num_keys.div_ceil(8)];
+    for &i in signers {
+        bitmap[i / 8] |= 1 << (i % 8);
+    }
+    bitmap
+}
+
+/// `<sig_1> ... <sig_M> <bitmap>`.
+fn multisig_spend(sigs: &[&[u8]], bitmap: &[u8]) -> Vec<u8> {
+    let mut builder = ScriptBuilder::new();
+    for sig in sigs {
+        builder.add_data(sig).unwrap();
+    }
+    builder.add_data(bitmap).unwrap();
+    builder.drain()
+}
+
+/// Keys, a P2SH entry for an M-of-N `OpCheckMultiSigPq` redeem script, a spending transaction, and every
+/// key's signature of it.
+struct MultisigFixture {
+    redeem_script: Vec<u8>,
+    tx: MutableTransaction<Transaction>,
+    sigs: Vec<Vec<u8>>,
+}
+
+impl MultisigFixture {
+    fn new(required: usize, num_keys: usize) -> Self {
+        let keys: Vec<_> = (0..num_keys).map(|i| keypair_from(0x10 * (i as u8 + 1))).collect();
+        let redeem_script = multisig_redeem_script_pq(keys.iter().map(|(pk, _)| pk), required, TAG).unwrap();
+        let entry = UtxoEntry::new(100_000, pay_to_script_hash_script(&redeem_script), 0, false, None);
+        let tx = spending_tx(0, &entry);
+        let sigs = keys.iter().map(|(_, sk)| sign_input(&tx, sk)).collect();
+        Self { redeem_script, tx, sigs }
+    }
+
+    fn spend(&mut self, sigs: &[&[u8]], bitmap: &[u8], script_units_limit: ScriptUnits) -> Result<ScriptUnits, TxScriptError> {
+        let spend = multisig_spend(sigs, bitmap);
+        self.tx.tx.inputs[0].signature_script = pay_to_script_hash_signature_script(self.redeem_script.clone(), spend).unwrap();
+        execute_input(&self.tx, pq_flags(), script_units_limit)
+    }
+
+    /// Spends with the signatures of `signers` in ascending order and the matching bitmap.
+    fn spend_by(&mut self, num_keys: usize, signers: &[usize], script_units_limit: ScriptUnits) -> Result<ScriptUnits, TxScriptError> {
+        let sigs: Vec<Vec<u8>> = signers.iter().map(|&i| self.sigs[i].clone()).collect();
+        let sigs: Vec<&[u8]> = sigs.iter().map(Vec::as_slice).collect();
+        self.spend(&sigs, &multisig_bitmap(num_keys, signers), script_units_limit)
+    }
+}
+
+#[test]
+fn test_checkmultisigpq_every_signer_set() {
+    for (required, num_keys) in [(2, 3), (3, 5)] {
+        let mut fixture = MultisigFixture::new(required, num_keys);
+        for signers in (0..num_keys).combinations(required) {
+            let used = fixture
+                .spend_by(num_keys, &signers, ScriptUnits(u64::MAX))
+                .unwrap_or_else(|err| panic!("{required}-of-{num_keys} {signers:?}: {err}"));
+
+            // Exactly `required` checks are charged; the rest is the ordinary cost of pushes and hashing.
+            let checks = ScriptUnits(required as u64 * TAG.cost().0);
+            assert!(used >= checks && used.0 - checks.0 < TAG.cost().0, "{signers:?}: used {used:?}");
+
+            assert_eq!(fixture.spend_by(num_keys, &signers, used), Ok(used), "{signers:?}");
+            assert!(
+                matches!(
+                    fixture.spend_by(num_keys, &signers, ScriptUnits(used.0 - 1)),
+                    Err(TxScriptError::ExceededCommittedScriptUnits { .. })
+                ),
+                "{signers:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_checkmultisigpq_rejects_non_canonical_bitmaps() {
+    let mut fixture = MultisigFixture::new(2, 3);
+    let sigs = [fixture.sigs[0].clone(), fixture.sigs[1].clone()];
+    let sigs = [sigs[0].as_slice(), sigs[1].as_slice()];
+    let mut spend = |bitmap: &[u8]| fixture.spend(&sigs, bitmap, ScriptUnits(u64::MAX));
+
+    assert_eq!(spend(&[0b011]).map(|_| ()), Ok(()));
+    // Fewer or more set bits than signatures.
+    assert_eq!(spend(&[0b001]), Err(PqSignatureError::MultiSigBitmapSignerCount(1, 2).into()));
+    assert_eq!(spend(&[0b111]), Err(PqSignatureError::MultiSigBitmapSignerCount(3, 2).into()));
+    assert_eq!(spend(&[0b000]), Err(PqSignatureError::MultiSigBitmapSignerCount(0, 2).into()));
+    // Bits at or above N.
+    assert_eq!(spend(&[0b1001]), Err(PqSignatureError::MultiSigBitmapKeyOutOfRange(3, 3).into()));
+    assert_eq!(spend(&[0b1000_0001]), Err(PqSignatureError::MultiSigBitmapKeyOutOfRange(7, 3).into()));
+    // Any length other than ceil(N / 8), including zero padding.
+    assert_eq!(spend(&[0b011, 0x00]), Err(PqSignatureError::InvalidMultiSigBitmapLength(2, 1).into()));
+    assert_eq!(spend(&[]), Err(PqSignatureError::InvalidMultiSigBitmapLength(0, 1).into()));
+}
+
+#[test]
+fn test_checkmultisigpq_signature_under_wrong_key_is_nullfail() {
+    let mut fixture = MultisigFixture::new(2, 3);
+    let (sig0, sig1) = (fixture.sigs[0].clone(), fixture.sigs[1].clone());
+
+    // Valid signatures of keys 1 and 2, but the bitmap selects keys 1 and 3.
+    assert_eq!(fixture.spend(&[&sig0, &sig1], &[0b101], ScriptUnits(u64::MAX)), Err(TxScriptError::NullFail));
+    // The right keys, but the signatures are not in key order.
+    assert_eq!(fixture.spend(&[&sig1, &sig0], &[0b011], ScriptUnits(u64::MAX)), Err(TxScriptError::NullFail));
+    // An empty signature next to a non-empty one.
+    assert_eq!(fixture.spend(&[&sig0, &[]], &[0b011], ScriptUnits(u64::MAX)), Err(TxScriptError::NullFail));
+    assert_eq!(fixture.spend(&[&[], &sig1], &[0b011], ScriptUnits(u64::MAX)), Err(TxScriptError::NullFail));
+}
+
+#[test]
+fn test_checkmultisigpq_empty_signatures_and_verify() {
+    let keys = [keypair_from(0x10), keypair_from(0x20), keypair_from(0x30)];
+    let pks = keys.iter().map(|(pk, _)| pk);
+    let redeem_script = multisig_redeem_script_pq(pks.clone(), 2, TAG).unwrap();
+    let run = |script: Vec<u8>, spend: Vec<u8>| {
+        let mut tx = spending_tx(0, &UtxoEntry::new(100_000, ScriptPublicKey::new(0, script.into()), 0, false, None));
+        tx.tx.inputs[0].signature_script = spend;
+        execute_input(&tx, pq_flags(), ScriptUnits(u64::MAX))
+    };
+
+    // All-empty signatures push false without a check.
+    let empty = multisig_spend(&[&[], &[]], &[0b011]);
+    let used = run([redeem_script.clone(), vec![OpNot]].concat(), empty.clone()).unwrap();
+    assert!(used < TAG.cost(), "used {used:?}");
+    let mut verify_script = redeem_script.clone();
+    *verify_script.last_mut().unwrap() = OpCheckMultiSigPqVerify;
+    assert_eq!(run([verify_script.clone(), vec![OpTrue]].concat(), empty), Err(TxScriptError::VerifyError));
+
+    // OpCheckMultiSigPqVerify consumes the result of a valid spend.
+    let verify_script = [verify_script, vec![OpTrue]].concat();
+    let tx = spending_tx(0, &UtxoEntry::new(100_000, ScriptPublicKey::new(0, verify_script.clone().into()), 0, false, None));
+    let sigs = [sign_input(&tx, &keys[0].1), sign_input(&tx, &keys[2].1)];
+    let spend = multisig_spend(&[&sigs[0], &sigs[1]], &[0b101]);
+    assert_eq!(run(verify_script, spend).map(|_| ()), Ok(()));
+
+    // Zero required signatures succeed with an all-zero bitmap, as OpCheckMultiSig does with M = 0.
+    let zero_of_three = multisig_redeem_script_pq(pks, 0, TAG).unwrap();
+    assert_eq!(run(zero_of_three.clone(), multisig_spend(&[], &[0])).map(|_| ()), Ok(()));
+    assert_eq!(run(zero_of_three, multisig_spend(&[], &[0b001])), Err(PqSignatureError::MultiSigBitmapSignerCount(1, 0).into()));
+}
+
+#[test]
+fn test_checkmultisigpq_key_and_count_errors() {
+    let (pk, _) = keypair();
+    let pk = pk.as_slice();
+    let run = |script: Vec<u8>| {
+        let mut tx = spending_tx(0, &UtxoEntry::new(100_000, ScriptPublicKey::new(0, script.into()), 0, false, None));
+        tx.tx.inputs[0].signature_script = multisig_spend(&[], &[0]);
+        execute_input(&tx, pq_flags(), ScriptUnits(u64::MAX))
+    };
+    let script = |required: i64, pks: &[&[u8]], num_keys: i64| {
+        let mut builder = ScriptBuilder::new();
+        builder.add_i64(required).unwrap();
+        for pk in pks {
+            builder.add_data(pk).unwrap();
+        }
+        builder.add_i64(num_keys).unwrap().add_data(&[TAG as u8]).unwrap().add_op(OpCheckMultiSigPq).unwrap();
+        builder.drain()
+    };
+
+    assert_eq!(run(script(0, &[pk, pk], 2)).map(|_| ()), Ok(()));
+    // Every key, signing or not, must have the parameter set's public key length.
+    assert_eq!(run(script(0, &[pk, &pk[1..]], 2)), Err(PqSignatureError::InvalidPublicKeyLength(pk.len() - 1, pk.len()).into()));
+    assert!(matches!(run(script(0, &[pk; 2], -1)), Err(TxScriptError::InvalidPubKeyCount(_))));
+    assert!(matches!(run(script(0, &[pk; 2], MAX_PUB_KEYS_PER_MUTLTISIG as i64 + 1)), Err(TxScriptError::InvalidPubKeyCount(_))));
+    assert!(matches!(run(script(3, &[pk; 2], 2)), Err(TxScriptError::InvalidSignatureCount(_))));
+    assert!(matches!(run(script(-1, &[pk; 2], 2)), Err(TxScriptError::InvalidSignatureCount(_))));
+}
+
+#[test]
+fn test_checkmultisigpq_disabled_behaves_as_unassigned_opcode() {
+    let mut fixture = MultisigFixture::new(2, 3);
+    let sigs = [fixture.sigs[0].clone(), fixture.sigs[1].clone()];
+    let spend = multisig_spend(&[&sigs[0], &sigs[1]], &[0b011]);
+    fixture.tx.tx.inputs[0].signature_script = pay_to_script_hash_signature_script(fixture.redeem_script.clone(), spend).unwrap();
+    assert_eq!(
+        execute_input(&fixture.tx, EngineFlags::default(), ScriptUnits(u64::MAX)),
+        Err(TxScriptError::InvalidOpcode("Opcode<0xdd>{ data:[] }".to_string()))
+    );
+    assert_eq!(execute_input(&fixture.tx, pq_flags(), ScriptUnits(u64::MAX)).map(|_| ()), Ok(()));
+
+    let spk = ScriptPublicKey::new(0, vec![OpCheckMultiSigPqVerify].into());
+    let tx = spending_tx(0, &UtxoEntry::new(100_000, spk, 0, false, None));
+    assert_eq!(
+        execute_input(&tx, EngineFlags::default(), ScriptUnits(u64::MAX)),
+        Err(TxScriptError::InvalidOpcode("Opcode<0xde>{ data:[] }".to_string()))
+    );
+
+    // In a branch that is not executed, the opcodes are skipped like any other unassigned opcode.
+    for flags in [EngineFlags::default(), pq_flags()] {
+        let spk = ScriptPublicKey::new(0, vec![OpFalse, OpIf, OpCheckMultiSigPq, OpCheckMultiSigPqVerify, OpEndIf, OpTrue].into());
+        let tx = spending_tx(0, &UtxoEntry::new(100_000, spk, 0, false, None));
+        assert_eq!(execute_input(&tx, flags, ScriptUnits(u64::MAX)).map(|_| ()), Ok(()));
+    }
+}
+
+#[test]
+fn test_multisig_pq_script_units_upper_bound() {
+    let (pk, _) = keypair();
+    let estimate = |spk: &ScriptPublicKey, sig_script: &[u8]| {
+        get_pq_sig_script_units_upper_bound::<PopulatedTransaction, SigHashReusedValuesUnsync>(sig_script, spk)
+    };
+    let max = ScriptUnits(MAX_PUB_KEYS_PER_MUTLTISIG as u64 * PqSigTag::max_cost().0);
+
+    // One check per key, signed or not, for every tag.
+    for tag in PqSigTag::ALL {
+        let pk = vec![0u8; tag.params().public_key_len()];
+        for (required, num_keys) in [(2, 3), (3, 5), (1, 17)] {
+            let redeem_script = multisig_redeem_script_pq(std::iter::repeat_n(&pk, num_keys), required, tag).unwrap();
+            let spk = pay_to_script_hash_script(&redeem_script);
+            let sig_script = pay_to_script_hash_signature_script(redeem_script, vec![]).unwrap();
+            assert_eq!(estimate(&spk, &sig_script), ScriptUnits(num_keys as u64 * tag.cost().0), "{tag:?} {required}-of-{num_keys}");
+        }
+    }
+
+    // The verify variant and a zero key count.
+    let spk = ScriptPublicKey::new(0, vec![Op2, Op3, OpCheckMultiSigPqVerify, OpFalse, Op3, OpCheckMultiSigPq].into());
+    assert_eq!(estimate(&spk, &[]), ScriptUnits(2 * TAG.cost().0));
+
+    // A key count or tag that cannot be read statically is charged the maximum.
+    let mut unknown_count = ScriptBuilder::new();
+    unknown_count.add_data(&pk).unwrap().add_op(OpDup).unwrap().add_op(Op3).unwrap().add_op(OpCheckMultiSigPq).unwrap();
+    for script in [vec![OpCheckMultiSigPq], vec![Op3, OpCheckMultiSigPq], vec![Op2, OpDup, OpCheckMultiSigPq], unknown_count.drain()] {
+        let spk = ScriptPublicKey::new(0, script.into());
+        assert_eq!(estimate(&spk, &[]), max);
+    }
+    let spk = ScriptPublicKey::new(
+        0,
+        ScriptBuilder::new().add_i64(21).unwrap().add_op(Op3).unwrap().add_op(OpCheckMultiSigPq).unwrap().drain().into(),
+    );
+    assert_eq!(estimate(&spk, &[]), max);
+
+    // The flag-aware total estimate includes them only while the opcodes are enabled.
+    let redeem_script = multisig_redeem_script_pq([&pk, &pk, &pk].into_iter(), 2, TAG).unwrap();
+    let spk = pay_to_script_hash_script(&redeem_script);
+    let sig_script = pay_to_script_hash_signature_script(redeem_script, vec![]).unwrap();
+    let base = estimate_script_units_upper_bound::<PopulatedTransaction, SigHashReusedValuesUnsync>(&sig_script, &spk, 100_000);
+    for (enabled, expected) in [(false, base), (true, base.saturating_add(ScriptUnits(3 * TAG.cost().0)))] {
+        let flags = EngineFlags { sigop_script_units: ScriptUnits(100_000), pq_signatures_enabled: enabled };
+        assert_eq!(
+            estimate_script_units_upper_bound_with_flags::<PopulatedTransaction, SigHashReusedValuesUnsync>(&sig_script, &spk, flags),
+            expected
+        );
+    }
 }

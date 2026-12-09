@@ -547,10 +547,42 @@ pub struct TxNotFinalized {}
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::input::InputBuilder;
+    use kaspa_consensus_core::{
+        config::params::TESTNET_PARAMS,
+        tx::{ScriptPublicKey, UtxoEntry},
+    };
+    use kaspa_txscript::{
+        opcodes::codes::{OpCheckSigPq, OpFalse, OpNot},
+        script_builder::ScriptBuilder,
+    };
+    use kaspa_txscript_errors::TxScriptError;
 
     // #[test]
     // fn it_works() {
     //     let result = add(2, 2);
     //     assert_eq!(result, 4);
     // }
+
+    #[test]
+    fn extract_tx_runs_pq_signature_opcodes_only_when_scheduled() {
+        // An empty signature makes OpCheckSigPq push false without verifying, so OpNot leaves true.
+        let script = ScriptBuilder::new().add_data(&[0x42; 48]).unwrap().add_data(&[0x20]).unwrap().drain();
+        let script = [script, vec![OpCheckSigPq, OpNot]].concat();
+        let entry = UtxoEntry::new(1_000, ScriptPublicKey::new(0, script.into()), 0, false, None);
+        let extract = |params: &Params| {
+            let input = InputBuilder::default().utxo_entry(entry.clone()).build().unwrap();
+            let finalizer = PSKT::<Creator>::default().constructor().input(input).signer().finalizer();
+            let finalized = finalizer.finalize_sync(|_| Ok::<_, String>(vec![vec![OpFalse]])).unwrap();
+            finalized.extractor().unwrap().extract_tx(params).map(|_| ())
+        };
+
+        let mut params = TESTNET_PARAMS;
+        assert_eq!(params.pq_signatures_activation, ForkActivation::never());
+        let unassigned = TxScriptError::InvalidOpcode("Opcode<0xdb>{ data:[] }".to_string());
+        assert_eq!(extract(&params), Err(ExtractError::TxScriptError(unassigned)));
+        params.pq_signatures_activation = ForkActivation::new(1_000);
+        assert_eq!(extract(&params), Ok(()));
+    }
 }

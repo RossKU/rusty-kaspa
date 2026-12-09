@@ -13,7 +13,7 @@ use sha2::Sha256;
 use sha2::digest::{FixedOutput, Update};
 
 /// Security parameter `n`, in bytes.
-const N: usize = 16;
+pub(super) const N: usize = 16;
 /// Largest WOTS+ chain count `len` (SLH-DSA-SHA2-128-24, `lg_w = 2`: `len1 = 64`, `len2 = 4`).
 const MAX_LEN: usize = 68;
 /// Largest `H_msg` output length `m`, in bytes: one SHA-256 output, so MGF1 takes a single block.
@@ -108,32 +108,27 @@ pub fn slh_verify(params: &SlhDsaParams, msg: &[u8], sig: &[u8], pk: &[u8]) -> b
     slh_verify_prefixed(params, &[], msg, sig, pk)
 }
 
-/// [`slh_verify`] over the message `msg_prefix || msg`, without copying it.
-pub(super) fn slh_verify_prefixed(params: &SlhDsaParams, msg_prefix: &[u8], msg: &[u8], sig: &[u8], pk: &[u8]) -> bool {
-    if pk.len() != params.public_key_len() || sig.len() != params.signature_len() {
+/// [`slh_verify`] over the message `msg_prefix || msg`, without copying it: FIPS 205 Algorithm 20,
+/// slh_verify_internal, over `M' = toByte(0, 1) || toByte(0, 1) || msg_prefix || msg`.
+pub(super) fn slh_verify_prefixed(p: &SlhDsaParams, msg_prefix: &[u8], msg: &[u8], sig: &[u8], pk: &[u8]) -> bool {
+    if pk.len() != p.public_key_len() || sig.len() != p.signature_len() {
         return false;
     }
     let (pk_seed, pk_root) = pk.split_at(N);
-    slh_verify_internal(params, &Sha2Hashes::new(pk_seed), [msg_prefix, msg], sig, pk_seed, pk_root)
-}
-
-/// FIPS 205 Algorithm 20, slh_verify_internal, over `M' = toByte(0, 1) || toByte(0, 1) || msg[0] || msg[1]`.
-///
-/// The caller has checked `sig.len() == p.signature_len()`.
-fn slh_verify_internal(p: &SlhDsaParams, hashes: &Sha2Hashes, msg: [&[u8]; 2], sig: &[u8], pk_seed: &[u8], pk_root: &[u8]) -> bool {
+    let hashes = Sha2Hashes::new(pk_seed);
     let (r, rest) = sig.split_at(N);
     let (sig_fors, sig_ht) = rest.split_at(p.k * (1 + p.a) * N);
 
-    let digest = hashes.h_msg(r, pk_seed, pk_root, msg);
+    let digest = hashes.h_msg(r, pk_seed, pk_root, [msg_prefix, msg]);
     let (md, idx_tree, idx_leaf) = split_digest(p, &digest[..p.m]);
 
     let mut adrs = Adrs::default();
     adrs.set_tree_address(idx_tree);
     adrs.set_type_and_clear(FORS_TREE);
     adrs.set_key_pair_address(idx_leaf);
-    let pk_fors = fors_pk_from_sig(p, hashes, sig_fors, md, &mut adrs);
+    let pk_fors = fors_pk_from_sig(p, &hashes, sig_fors, md, &mut adrs);
 
-    ht_verify(p, hashes, &pk_fors, sig_ht, idx_tree, idx_leaf, pk_root)
+    ht_verify(p, &hashes, &pk_fors, sig_ht, idx_tree, idx_leaf, pk_root)
 }
 
 /// Splits an `H_msg` digest into the FORS message digest, the tree index and the leaf index
@@ -322,8 +317,7 @@ impl Adrs {
     }
 
     fn set_tree_address(&mut self, tree: u64) {
-        // The tree address is 12 bytes; its top four bytes are always zero for supported heights.
-        self.0[4..8].fill(0);
+        // The tree address is 12 bytes; its top four bytes stay zero and are not part of the compressed address.
         self.0[8..16].copy_from_slice(&tree.to_be_bytes());
     }
 
@@ -574,7 +568,7 @@ mod tests {
     #[test]
     fn test_fips205_sha2_128s_cross_check() {
         use fips205::slh_dsa_sha2_128s as oracle;
-        let (pk, sk) = oracle::KG::keygen_from_seed(&[0x01; oracle::N], &[0x02; oracle::N], &[0x03; oracle::N]);
+        let (pk, sk) = oracle::KG::keygen_with_seeds(&[0x01; oracle::N], &[0x02; oracle::N], &[0x03; oracle::N]);
         let sig = sk.try_sign(&MSG, &[], false).expect("fips205 signing");
         let pk = pk.into_bytes();
         assert_eq!(pk.len(), SLH_DSA_SHA2_128S.public_key_len());

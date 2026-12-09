@@ -10,6 +10,7 @@ use kaspa_consensus_core::{
     },
 };
 use kaspa_txscript_errors::TxScriptError;
+use std::time::{Duration, Instant};
 
 use crate::{
     EngineCtx, EngineFlags, TxScriptEngine,
@@ -253,7 +254,7 @@ fn test_checksigpq_tag_errors() {
         spend(&spending_tx(0, &UtxoEntry::new(100_000, spk, 0, false, None)), sig_push(&[1; 8]))
     };
 
-    // Among them the FIPS 205 and other SP 800-230 ipd tags of the full proposal, which are not supported.
+    // Every tag other than 0x10 and 0x20 is unknown.
     for unknown in [0x01, 0x0c, 0x11, 0x15, 0x1f, 0x21, 0x7f, 0xff] {
         assert_eq!(run(checksig_script(&pk, unknown, false)), Err(PqSignatureError::UnknownTag(unknown).into()), "{unknown:#04x}");
     }
@@ -442,11 +443,21 @@ fn test_checksigpq_consumes_tag_cost() {
     let used = execute_input(&tx, pq_flags(), ScriptUnits(u64::MAX)).unwrap();
     // The rest is the ordinary cost of the pushes, far below the signature check.
     assert!(used >= SHRINCS.cost() && used.0 - SHRINCS.cost().0 < SHRINCS.cost().0, "used {used:?}, tag cost {:?}", SHRINCS.cost());
-    assert!(matches!(
-        execute_input(&tx, pq_flags(), ScriptUnits(SHRINCS.cost().0 - 1)),
-        Err(TxScriptError::ExceededCommittedScriptUnits { .. })
-    ));
+    let short = ScriptUnits(SHRINCS.cost().0 - 1);
+    assert!(matches!(execute_input(&tx, pq_flags(), short), Err(TxScriptError::ExceededCommittedScriptUnits { .. })));
     assert_eq!(execute_input(&tx, pq_flags(), used).map(|_| ()), Ok(()));
+
+    // An input that runs out of units does not reach verification, which is the only work it skips, so it
+    // takes a fraction of the time of one that is verified. The fastest of several interleaved runs is compared.
+    let (mut out_of_units, mut verified) = (Duration::MAX, Duration::MAX);
+    for _ in 0..10 {
+        for (limit, fastest) in [(short, &mut out_of_units), (used, &mut verified)] {
+            let start = Instant::now();
+            let _ = execute_input(&tx, pq_flags(), limit);
+            *fastest = (*fastest).min(start.elapsed());
+        }
+    }
+    assert!(out_of_units * 4 < verified, "out of units after {out_of_units:?}, verified after {verified:?}");
 
     // The cost is charged before verification: a signature that would fail runs out of units first.
     let (pk, sig) = slh_dsa_vector();

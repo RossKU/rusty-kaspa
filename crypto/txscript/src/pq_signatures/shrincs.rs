@@ -15,10 +15,7 @@
 //! Every other indicator selects the stateful component of the draft, a one-time signature scheme that
 //! is not supported here.
 
-use super::slh_dsa::{self, SHRINCS_STATELESS};
-
-/// Hash output length in bytes.
-const N: usize = 16;
+use super::slh_dsa::{self, N, SHRINCS_STATELESS};
 
 /// Length of a SHRINCS public key, `pk_seed || sl_root || sf_root`.
 pub const PUBLIC_KEY_LEN: usize = 3 * N;
@@ -169,6 +166,19 @@ mod tests {
         assert!(!verify_stateless(&msg, &[], &pk), "empty signature accepted");
         assert!(!verify_stateless(&msg, &sig, &pk[..PUBLIC_KEY_LEN - 1]), "truncated public key accepted");
         assert!(!verify_stateless(&msg, &sig, &[pk.as_slice(), &[0]].concat()), "extended public key accepted");
+        for len in [0, N, 2 * N - 1] {
+            assert!(!verify_stateless(&msg, &sig, &pk[..len]), "{len}-byte public key accepted");
+        }
+
+        // `sf_root || msg` is signed as one string, so moving the boundary between the public key and the
+        // message must not verify.
+        let longer_pk = [pk.as_slice(), &msg[..1]].concat();
+        assert!(!verify_stateless(&msg[1..], &sig, &longer_pk), "first message byte moved into the public key accepted");
+        let (shorter_pk, last_pk_byte) = pk.split_at(PUBLIC_KEY_LEN - 1);
+        assert!(
+            !verify_stateless(&[last_pk_byte, &msg].concat(), &sig, shorter_pk),
+            "last public key byte moved into the message accepted"
+        );
     }
 
     /// The stateful signatures of the reference vectors are valid under `shrincs_verify` but not stateless

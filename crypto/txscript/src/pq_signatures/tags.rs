@@ -60,31 +60,29 @@ impl PqSigTag {
     ///
     /// Prices are in multiples of one Schnorr signature operation at 1000 grams: `ceil(2 * T / T_schnorr)`,
     /// where `T` is the mean verification time with the tag and `T_schnorr` that of one Schnorr verification
-    /// (`secp256k1` `verify_schnorr`), both measured in one release run of `benches/pq_signatures.rs` on one
-    /// aarch64 device, with `T_schnorr = 44.56 us`. As for
-    /// [`ZkTag::cost`](crate::zk_precompiles::tags::ZkTag::cost), they are fixed amounts of compute rather
-    /// than multiples of `mass_per_sig_op`, which prices the secp256k1 signature operations only.
+    /// (`secp256k1` `verify_schnorr`). As for [`ZkTag::cost`](crate::zk_precompiles::tags::ZkTag::cost), they
+    /// are fixed amounts of compute rather than multiples of `mass_per_sig_op`, which prices the secp256k1
+    /// signature operations only.
+    ///
+    /// The times are release runs of `benches/pq_signatures.rs` on one aarch64 device, which verifies one test
+    /// vector per tag. Each vector's time is scaled by its SHA-256 compression count to the mean count over
+    /// random messages:
+    ///
+    /// - SLH-DSA-SHA2-128-24: in one run, `T_schnorr = 44.56 us` and 93.9 us for a vector of 302 compressions;
+    ///   the mean of 299.5 gives `T = 93.1 us` and 5.
+    /// - SHRINCS stateless: in a later run, its vector of 1683 compressions took 6.00 times the SLH-DSA-SHA2-128-24
+    ///   vector, 563.1 us on the run above; the mean of 1578.6 gives `T = 528.2 us` and 24.
     ///
     /// The factor 2 covers signers who grind the randomizer `R` for messages whose WOTS+ digits are small,
-    /// which makes the verifier walk longer hash chains than the mean an ordinary signature costs.
-    /// For the FIPS 205 128s and 128f sets, `2^40` grinding work reaches about 1.6 times the mean verification
-    /// time and no message reaches more than 1.78 to 1.88 times, so twice the mean bounds both.
-    ///
-    /// - SLH-DSA-SHA2-128-24: `T = 93.9 us`, which gives 5.
-    /// - SHRINCS stateless was measured in a later run of the same bench, so its time is scaled by the ratio
-    ///   of the SLH-DSA-SHA2-128s times of the two runs (738.6 us / 602.9 us) onto the baseline above:
-    ///   463.3 us for a reference vector needing 1682 SHA-256 compressions, scaled to the mean of about 1578
-    ///   for random signatures and onto the baseline, gives `T = 532.5 us` and 24. The draft's maximum of
-    ///   2792 compressions is 1.77 times that mean.
+    /// which makes the verifier walk longer hash chains. The most expensive message takes 1.33 times the mean
+    /// compressions for SLH-DSA-SHA2-128-24 (398) and 1.77 times for SHRINCS stateless (2793), and `2^40`
+    /// grinding work reaches at most about 1.20 and 1.53 times, so twice the mean bounds both.
     pub fn cost(&self) -> ScriptUnits {
-        Gram(1000 * self.schnorr_equivalents()).into()
-    }
-
-    const fn schnorr_equivalents(&self) -> u64 {
-        match self {
+        let schnorr_equivalents = match self {
             PqSigTag::SlhDsaSha2_128_24 => 5,
             PqSigTag::ShrincsStateless => 24,
-        }
+        };
+        Gram(1000 * schnorr_equivalents).into()
     }
 
     /// The highest cost among supported tags, charged by static estimates when the tag is unknown.

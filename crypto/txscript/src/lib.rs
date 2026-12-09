@@ -462,17 +462,12 @@ fn get_pq_sig_script_units_upper_bound_by_opcodes<T: VerifiableTransaction, Reus
     for (i, op) in opcodes.iter().enumerate() {
         match op {
             Ok(op) if matches!(op.value(), codes::OpCheckSigPq | codes::OpCheckSigPqVerify) => {
-                let tag = i.checked_sub(1).and_then(|prev| opcodes[prev].as_ref().ok());
-                let cost = match tag {
-                    Some(tag) if (codes::OpTrue..=codes::Op16).contains(&tag.value()) => {
-                        compute_pq_sig_cost(tag.value() - codes::OpTrue + 1)
-                    }
-                    Some(tag) if tag.is_push_opcode() => {
-                        tag.get_data().first().copied().map_or_else(PqSigTag::max_cost, compute_pq_sig_cost)
-                    }
-                    _ => PqSigTag::max_cost(),
+                let tag = match i.checked_sub(1).and_then(|prev| opcodes[prev].as_ref().ok()) {
+                    Some(op) if (codes::OpTrue..=codes::Op16).contains(&op.value()) => Some(op.value() - codes::OpTrue + 1),
+                    Some(op) if op.is_push_opcode() => op.get_data().first().copied(),
+                    _ => None,
                 };
-                units = units.saturating_add(cost);
+                units = units.saturating_add(tag.map_or_else(PqSigTag::max_cost, compute_pq_sig_cost));
             }
             Ok(_) => {}
             Err(_) => return units, // If there's an error in parsing an opcode, the script won't consume any more cost from this point.

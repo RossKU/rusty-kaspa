@@ -33,22 +33,42 @@ const SLH_DSA: PqSigTag = PqSigTag::SlhDsaSha2_128_24;
 /// transactions below; the header of the fixture file states their source.
 const SHRINCS_FIXTURE: &str = include_str!("test-data/shrincs_opcode_signatures.txt");
 
-fn shrincs_field(name: &str) -> Vec<u8> {
-    let line = SHRINCS_FIXTURE.lines().find_map(|line| line.strip_prefix(name).and_then(|rest| rest.strip_prefix('='))).expect(name);
+/// SLH-DSA-SHA2-128-24 signatures by the kaspa-pqv signer over the signature hashes of the transactions
+/// below; the header of the fixture file states their source.
+const SLH_DSA_FIXTURE: &str = include_str!("test-data/slh_dsa_sha2_128_24_opcode_signatures.txt");
+
+fn fixture_field(fixture: &str, name: &str) -> Vec<u8> {
+    let line = fixture.lines().find_map(|line| line.strip_prefix(name).and_then(|rest| rest.strip_prefix('='))).expect(name);
     crate::hex::decode(line).expect("fixture hex")
 }
 
-/// The SHRINCS fixture signature `name` with the SIG_HASH_ALL type byte appended, checked to sign the
-/// signature hash of `tx`.
-fn shrincs_sig(name: &str, tx: &MutableTransaction<Transaction>) -> Vec<u8> {
+/// The fixture signature `name` with the SIG_HASH_ALL type byte appended, checked to sign the signature
+/// hash of `tx`.
+fn fixture_sig(fixture: &str, name: &str, tx: &MutableTransaction<Transaction>) -> Vec<u8> {
     let reused_values = SigHashReusedValuesUnsync::new();
     let sig_hash = calc_schnorr_signature_hash(&tx.as_verifiable(), 0, SIG_HASH_ALL, &reused_values);
     assert_eq!(
         sig_hash.as_bytes().to_vec(),
-        shrincs_field(&format!("{name}_sighash")),
+        fixture_field(fixture, &format!("{name}_sighash")),
         "{name}: the fixture signs another signature hash"
     );
-    [shrincs_field(&format!("{name}_sig")), vec![SIG_HASH_ALL.to_u8()]].concat()
+    [fixture_field(fixture, &format!("{name}_sig")), vec![SIG_HASH_ALL.to_u8()]].concat()
+}
+
+fn shrincs_field(name: &str) -> Vec<u8> {
+    fixture_field(SHRINCS_FIXTURE, name)
+}
+
+fn shrincs_sig(name: &str, tx: &MutableTransaction<Transaction>) -> Vec<u8> {
+    fixture_sig(SHRINCS_FIXTURE, name, tx)
+}
+
+fn slh_dsa_pk() -> Vec<u8> {
+    fixture_field(SLH_DSA_FIXTURE, "pk")
+}
+
+fn slh_dsa_sig(name: &str, tx: &MutableTransaction<Transaction>) -> Vec<u8> {
+    fixture_sig(SLH_DSA_FIXTURE, name, tx)
 }
 
 /// The SLH-DSA-SHA2-128-24 kaspa-pqv vector: a well-formed signature over a message that is not a
@@ -121,22 +141,32 @@ fn plain_input(pk: &[u8], tag: u8, verify: bool, lock_time: u64) -> MutableTrans
     spending_tx(lock_time, &UtxoEntry::new(100_000, spk, 0, false, None))
 }
 
-/// A 2-of-3 redeem script composed from OpCheckSigPq. Each check consumes the signature on top of the stack,
-/// OpSwap brings the next signature up, and the results are summed. A key holder who does not sign leaves an
-/// empty push, which yields false without a signature check.
-fn multisig_2_of_3_script(pks: [&[u8]; 3], tag: u8) -> Vec<u8> {
+/// A 2-of-3 redeem script composed from OpCheckSigPq, over keys given as `(public key, tag)`. Each check
+/// consumes the signature on top of the stack, OpSwap brings the next signature up, and the results are
+/// summed. A key holder who does not sign leaves an empty push, which yields false without a signature check.
+fn multisig_2_of_3_script(keys: [(&[u8], u8); 3]) -> Vec<u8> {
     let mut builder = ScriptBuilder::new();
-    for (i, pk) in pks.iter().rev().enumerate() {
+    for (i, (pk, tag)) in keys.iter().rev().enumerate() {
         if i > 0 {
             builder.add_op(OpSwap).unwrap();
         }
-        builder.add_data(pk).unwrap().add_data(&[tag]).unwrap().add_op(OpCheckSigPq).unwrap();
+        builder.add_data(pk).unwrap().add_data(&[*tag]).unwrap().add_op(OpCheckSigPq).unwrap();
         if i > 0 {
             builder.add_op(OpAdd).unwrap();
         }
     }
     builder.add_op(Op2).unwrap().add_op(OpNumEqual).unwrap();
     builder.drain()
+}
+
+/// A signature script for a [`multisig_2_of_3_script`] redeem script: signature pushes in key order, with an
+/// empty push for a key that does not sign. The last push is checked against the last key.
+fn multisig_sig_script(redeem_script: &[u8], slots: [Option<&Vec<u8>>; 3]) -> Vec<u8> {
+    let mut builder = ScriptBuilder::new();
+    for slot in slots {
+        builder.add_data(slot.map_or(&[][..], |sig| sig.as_slice())).unwrap();
+    }
+    pay_to_script_hash_signature_script(redeem_script.to_vec(), builder.drain()).unwrap()
 }
 
 #[test]
@@ -168,19 +198,12 @@ fn test_checksigpq_p2sh() {
 #[test]
 fn test_checksigpq_multisig_2_of_3() {
     let pks = [shrincs_field("pk_a"), shrincs_field("pk_b"), shrincs_field("pk_c")];
-    let redeem_script = multisig_2_of_3_script([&pks[0], &pks[1], &pks[2]], SHRINCS as u8);
+    let redeem_script = multisig_2_of_3_script([(&pks[0], SHRINCS as u8), (&pks[1], SHRINCS as u8), (&pks[2], SHRINCS as u8)]);
     let entry = UtxoEntry::new(100_000, pay_to_script_hash_script(&redeem_script), 0, false, None);
     let tx = spending_tx(0, &entry);
     let sigs = ["multisig_a", "multisig_b", "multisig_c"].map(|name| shrincs_sig(name, &tx));
 
-    // Signature pushes in key order; the last push is checked against the last key.
-    let spend_with = |slots: [Option<&Vec<u8>>; 3]| {
-        let mut builder = ScriptBuilder::new();
-        for slot in slots {
-            builder.add_data(slot.map_or(&[][..], |sig| sig.as_slice())).unwrap();
-        }
-        spend(&tx, pay_to_script_hash_signature_script(redeem_script.clone(), builder.drain()).unwrap())
-    };
+    let spend_with = |slots: [Option<&Vec<u8>>; 3]| spend(&tx, multisig_sig_script(&redeem_script, slots));
 
     // Any two of the three keys spend, and an empty slot is not charged a signature check.
     for slots in
@@ -344,6 +367,73 @@ fn test_checksigpq_slh_dsa_sha2_128_24() {
 }
 
 #[test]
+fn test_checksigpq_slh_dsa_sha2_128_24_plain_script() {
+    let pk = slh_dsa_pk();
+    for (verify, name) in [(false, "plain"), (true, "plain_verify")] {
+        let tx = plain_input(&pk, SLH_DSA as u8, verify, 0);
+        let sig = slh_dsa_sig(name, &tx);
+        let used = spend(&tx, sig_push(&sig)).unwrap();
+        assert!(used >= SLH_DSA.cost() && used.0 - SLH_DSA.cost().0 < SLH_DSA.cost().0, "{name}: used {used:?}");
+
+        // The same signature on a transaction with a different signature hash fails.
+        let other = plain_input(&pk, SLH_DSA as u8, verify, 1);
+        let expected = if verify { TxScriptError::VerifyError } else { TxScriptError::EvalFalse };
+        assert_eq!(spend(&other, sig_push(&sig)), Err(expected), "{name}");
+    }
+}
+
+#[test]
+fn test_checksigpq_slh_dsa_sha2_128_24_p2sh() {
+    let redeem_script = checksig_script(&slh_dsa_pk(), SLH_DSA as u8, false);
+    let entry = UtxoEntry::new(100_000, pay_to_script_hash_script(&redeem_script), 0, false, None);
+    let tx = spending_tx(0, &entry);
+    let sig = slh_dsa_sig("p2sh", &tx);
+    let sig_script = pay_to_script_hash_signature_script(redeem_script, sig_push(&sig)).unwrap();
+    assert_eq!(spend(&tx, sig_script.clone()).map(|_| ()), Ok(()));
+    assert_eq!(spend(&spending_tx(1, &entry), sig_script), Err(TxScriptError::EvalFalse));
+}
+
+/// A 2-of-3 multisig over one SLH-DSA-SHA2-128-24 key and SHRINCS keys A and B.
+#[test]
+fn test_checksigpq_multisig_2_of_3_mixed_tags() {
+    let (slh_dsa_pk, pk_a, pk_b) = (slh_dsa_pk(), shrincs_field("pk_a"), shrincs_field("pk_b"));
+    let redeem_script = multisig_2_of_3_script([(&slh_dsa_pk, SLH_DSA as u8), (&pk_a, SHRINCS as u8), (&pk_b, SHRINCS as u8)]);
+    let entry = UtxoEntry::new(100_000, pay_to_script_hash_script(&redeem_script), 0, false, None);
+    let tx = spending_tx(0, &entry);
+    let sigs = [slh_dsa_sig("multisig", &tx), shrincs_sig("mixed_multisig_a", &tx), shrincs_sig("mixed_multisig_b", &tx)];
+    let costs = [SLH_DSA.cost(), SHRINCS.cost(), SHRINCS.cost()];
+
+    // Any two of the three keys spend, and only the two signed slots are charged a signature check.
+    for signers in [[0, 1], [0, 2], [1, 2]] {
+        let slots: [Option<&Vec<u8>>; 3] = std::array::from_fn(|i| signers.contains(&i).then_some(&sigs[i]));
+        let used = spend(&tx, multisig_sig_script(&redeem_script, slots)).unwrap();
+        let charged = costs[signers[0]].0 + costs[signers[1]].0;
+        assert!(used.0 >= charged && used.0 - charged < SLH_DSA.cost().0, "{signers:?}: used {used:?}");
+
+        // The same signatures on a transaction with a different signature hash fail.
+        assert_eq!(spend(&spending_tx(1, &entry), multisig_sig_script(&redeem_script, slots)), Err(TxScriptError::EvalFalse));
+    }
+
+    // One signature does not reach the threshold, and neither does a valid signature in another key's slot.
+    for (i, sig) in sigs.iter().enumerate() {
+        let slots: [Option<&Vec<u8>>; 3] = std::array::from_fn(|j| (i == j).then_some(sig));
+        assert_eq!(spend(&tx, multisig_sig_script(&redeem_script, slots)), Err(TxScriptError::EvalFalse), "{i}");
+    }
+    assert_eq!(spend(&tx, multisig_sig_script(&redeem_script, [Some(&sigs[0]), Some(&sigs[2]), None])), Err(TxScriptError::EvalFalse));
+    // The SLH-DSA signature in a SHRINCS slot has the wrong length for that tag.
+    assert_eq!(
+        spend(&tx, multisig_sig_script(&redeem_script, [None, Some(&sigs[1]), Some(&sigs[0])])),
+        Err(PqSignatureError::InvalidSignatureLength(SLH_DSA.signature_len(), SHRINCS.signature_len()).into())
+    );
+
+    // The static estimate charges every OpCheckSigPq in the redeem script at its own tag's cost.
+    let sig_script = pay_to_script_hash_signature_script(redeem_script.clone(), vec![]).unwrap();
+    let estimate =
+        get_pq_sig_script_units_upper_bound::<PopulatedTransaction, SigHashReusedValuesUnsync>(&sig_script, &entry.script_public_key);
+    assert_eq!(estimate, ScriptUnits(costs.iter().map(|cost| cost.0).sum()));
+}
+
+#[test]
 fn test_checksigpq_consumes_tag_cost() {
     let pk = shrincs_field("pk_a");
     let mut tx = plain_input(&pk, SHRINCS as u8, false, 0);
@@ -416,7 +506,7 @@ fn test_script_units_estimate_without_pq_signatures_is_unchanged() {
         pq_opcodes.to_vec(),
         checksig_script(&pk, SHRINCS as u8, false),
         checksig_script(&pk[..32], SLH_DSA as u8, true),
-        multisig_2_of_3_script([&pk, &pk, &pk], SHRINCS as u8),
+        multisig_2_of_3_script([(&pk, SHRINCS as u8), (&pk, SHRINCS as u8), (&pk, SHRINCS as u8)]),
         ScriptBuilder::new().add_data(&pq_opcodes).unwrap().add_op(0xdb).unwrap().drain(),
     ];
     for script in scripts {

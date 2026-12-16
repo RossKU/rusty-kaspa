@@ -341,6 +341,18 @@ pub fn vector_cases() -> Vec<Case> {
     let mut cases = vec![];
     let qblob = |n: usize, seed: u32| (0..n as u32).flat_map(|i| qm31(seed + i)).collect::<Vec<u8>>();
     let mblob = |n: usize, seed: u32| (0..n as u32).flat_map(|i| e4((seed + i) * 7919 % P)).collect::<Vec<u8>>();
+    // OpGather: src idx width -> selected elements.
+    for n in [16usize, 152, 515] {
+        let mut prelude = vec![];
+        data(&mut prelude, &qblob(407, 1));
+        let idx: Vec<u8> = (0..n as u16).flat_map(|i| (i * 7 % 407).to_le_bytes()).collect();
+        data(&mut prelude, &idx);
+        let mut args = vec![];
+        num(&mut args, 16);
+        let body = [vec![Op2Dup], args.clone(), vec![OpGather, OpDrop]].concat();
+        let base = [vec![Op2Dup], args, vec![Op2Drop, OpDrop]].concat();
+        cases.push(Case { name: format!("Gather 16B n={n}"), prelude, depth: 2, body, base, n: 500 });
+    }
     // OpFieldDot: a b n m (two operands copied by Op2Dup each iteration).
     let mut dot = |name: String, a: Vec<u8>, b: Vec<u8>, n: usize, m: usize, iters: usize| {
         let mut prelude = vec![];

@@ -319,3 +319,28 @@ fn merkle_multi_single_opening_matches_hash_chain() {
     assert_eq!(run(&s), Ok(()));
     assert_eq!(run(&merkle_script(&all[q as usize], &[q], &sib, &root, depth as i64, 0, 0)), Ok(()));
 }
+
+#[test]
+fn gather_selects_and_zero_fills() {
+    let src: Vec<u8> = (0..40u8).collect(); // ten 4-byte elements
+    let idx: Vec<u8> = [3u16, 0, u16::MAX, 9, 3].iter().flat_map(|i| i.to_le_bytes()).collect();
+    let want: Vec<u8> = [&src[12..16], &src[0..4], &[0u8; 4][..], &src[36..40], &src[12..16]].concat();
+    let mut s = vec![];
+    data(&mut s, &src);
+    data(&mut s, &idx);
+    num(&mut s, 4);
+    s.push(OpGather);
+    data(&mut s, &want);
+    s.push(OpEqual);
+    assert_eq!(run(&s), Ok(()));
+    for (src_len, idx, w) in [(40usize, vec![10u8, 0], 4i64), (40, vec![1u8], 4), (40, vec![], 4), (38, vec![0, 0], 4), (40, vec![0, 0], 0)] {
+        let mut s = vec![];
+        data(&mut s, &vec![1u8; src_len]);
+        data(&mut s, &idx);
+        num(&mut s, w);
+        s.push(OpGather);
+        s.push(OpDrop);
+        s.push(OpTrue);
+        assert!(run(&s).is_err(), "src {src_len} idx {idx:?} w {w}");
+    }
+}

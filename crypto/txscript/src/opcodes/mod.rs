@@ -147,7 +147,10 @@ fn vec_count(n: i64) -> Result<usize, TxScriptError> {
     }
 }
 
-pub const MERKLE_MULTI_FIXED_UNITS: u64 = 1000;
+pub const MERKLE_MULTI_FIXED_UNITS: u64 = 5000;
+/// OpGather: fixed + per selected element (the result bytes are also charged as pushed bytes).
+pub const GATHER_FIXED_UNITS: u64 = 500;
+pub const GATHER_PER_ELEMENT_UNITS: u64 = 5;
 
 /// Hash-count plan of a multi-leaf Merkle opening; returns (unique leaves, node hashes, siblings).
 pub(crate) fn merkle_multi_plan(starts: &[u64], m: u64, depth: u32) -> (usize, usize, usize) {
@@ -1798,7 +1801,33 @@ opcode_list! {
         })
     }
     opcode OpMerkleMulti<0xe7, 1>(self, vm) merkle_multi(vm)
-    opcode OpUnknown232<0xe8, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
+    opcode OpGather<0xe8, 1>(self, vm) {
+        let [width]: [i64; 1] = vm.dstack.pop_items()?;
+        let [src, idx] = vm.dstack.pop_raw()?;
+        let fail = |reason: String| Err(TxScriptError::InvalidState(reason));
+        let width = match usize::try_from(width) {
+            Ok(w) if (1..=MAX_SCRIPT_ELEMENT_SIZE).contains(&w) => w,
+            _ => return fail(format!("gather width {width} out of range")),
+        };
+        if src.len() % width != 0 || idx.is_empty() || idx.len() % 2 != 0 {
+            return fail(format!("gather of {} index bytes from {} bytes in elements of {width}", idx.len(), src.len()));
+        }
+        let count = idx.len() / 2;
+        if count.saturating_mul(width) > MAX_SCRIPT_ELEMENT_SIZE {
+            return fail("gather result exceeds the element size limit".to_string());
+        }
+        vm.consume_script_units(ScriptUnits(GATHER_FIXED_UNITS.saturating_add((count as u64).saturating_mul(GATHER_PER_ELEMENT_UNITS))))?;
+        let n_src = src.len() / width;
+        let mut out = Vec::with_capacity(count * width);
+        for c in idx.chunks(2) {
+            match u16::from_le_bytes([c[0], c[1]]) {
+                u16::MAX => out.resize(out.len() + width, 0),
+                i if (i as usize) < n_src => out.extend_from_slice(&src[i as usize * width..(i as usize + 1) * width]),
+                i => return fail(format!("gather index {i} outside {n_src} elements")),
+            }
+        }
+        vm.dstack.push(out.into())
+    }
     opcode OpUnknown233<0xe9, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpUnknown234<0xea, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpUnknown235<0xeb, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
@@ -1958,7 +1987,6 @@ mod test {
     fn test_opcode_invalid() {
         let tests: Vec<Box<dyn OpCodeImplementation<PopulatedTransaction, SigHashReusedValuesUnsync>>> = vec![
             opcodes::OpUnknown202::empty().expect("Should accept empty"),
-            opcodes::OpUnknown232::empty().expect("Should accept empty"),
             opcodes::OpUnknown233::empty().expect("Should accept empty"),
             opcodes::OpUnknown234::empty().expect("Should accept empty"),
             opcodes::OpUnknown235::empty().expect("Should accept empty"),

@@ -280,7 +280,7 @@ impl G {
         self.st.last_mut().unwrap().name = Some(n.to_string());
     }
     fn depth(&self, n: &str) -> usize {
-        self.st.iter().rev().position(|s| s.name.as_deref() == Some(n)).unwrap_or_else(|| panic!("no slot {n}"))
+        self.st.iter().rev().position(|s| s.name.as_deref() == Some(n)).unwrap_or_else(|| panic!("no slot {n} in {:?}", self.st.iter().map(|s| s.name.clone()).collect::<Vec<_>>()))
     }
     fn pick(&mut self, n: &str) {
         let (d, w) = (self.depth(n), self.st[self.st.len() - 1 - self.depth(n)].width);
@@ -1439,6 +1439,37 @@ pub fn build_opts(pf: &Proof, opts: &Opts) -> Parts {
     let mut onetx = vec![];
     let mut onetx_marks = vec![];
     for &k in &opts.onetx {
+        if opts.vector {
+            let (built, marks) = vector_onetx(&VecCtx {
+                pf,
+                k,
+                g_setup: &g_setup_body,
+                q_base,
+                ctx: &ctx,
+                pl: &pl.b,
+                stride,
+                ql: &ql,
+                digest: &digest,
+                responses: &responses,
+                n_groups: groups.len(),
+                leaf_pos: &leaf_pos,
+                queries: &queries,
+                steps: &steps,
+                log_n,
+                n_cols,
+                c_pos,
+                c_oqc,
+                c_alpha,
+                c_groups,
+                c_trace,
+                c_fri,
+                c_last,
+                alpha_index: &alphas.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
+            });
+            onetx_marks.push(marks);
+            onetx.push((k, built));
+            continue;
+        }
         let mut g = g_setup_body.clone();
         g.base = q_base;
         g.mark("setup");
@@ -1486,6 +1517,518 @@ pub fn build_opts(pf: &Proof, opts: &Opts) -> Parts {
         onetx,
         onetx_layout: (q_base, ctx.len(), stride),
         onetx_marks,
+    }
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// Vector one-transaction verifier (phase 2): OpFieldDot / OpFieldBatchInv / OpFieldPowers /
+// OpFieldFold / OpGather / OpMerkleMulti.
+// Payload: setup payload | context | for each trace tree t: k leaves, multi-proof siblings |
+//          for each FRI layer l: k cosets, multi-proof siblings.
+// ---------------------------------------------------------------------------------------------
+
+struct VecCtx<'a> {
+    pf: &'a Proof,
+    k: usize,
+    g_setup: &'a G,
+    q_base: usize,
+    ctx: &'a [u8],
+    pl: &'a [u8],
+    stride: usize,
+    ql: &'a QueryLayout,
+    digest: &'a [u8],
+    responses: &'a [Response],
+    n_groups: usize,
+    leaf_pos: &'a [Vec<usize>],
+    queries: &'a [usize],
+    steps: &'a [u32],
+    log_n: u32,
+    n_cols: [usize; 4],
+    c_pos: usize,
+    c_oqc: usize,
+    c_alpha: usize,
+    c_groups: usize,
+    c_trace: usize,
+    c_fri: usize,
+    c_last: usize,
+    alpha_index: &'a [String],
+}
+
+fn b2s(parts: &[&[u8]]) -> Vec<u8> {
+    let mut st = Blake2s256::new();
+    parts.iter().for_each(|p| st.update(p));
+    st.finalize().to_vec()
+}
+
+/// Canonical multi-proof siblings (level by level, ascending index) for openings of 2^log_m leaves,
+/// derived from the per-query authentication paths above each opening.
+fn multi_siblings(openings: &[(u64, Vec<Vec<u8>>, Vec<Vec<u8>>)], log_m: u32, depth: u32) -> Vec<u8> {
+    let m = 1u64 << log_m;
+    let mut known: HashMap<(u32, u64), Vec<u8>> = HashMap::new();
+    let mut set = std::collections::BTreeSet::new();
+    for (start, leaves, path) in openings {
+        let mut level: Vec<Vec<u8>> = leaves.iter().map(|l| b2s(&[l])).collect();
+        for (j, h) in level.iter().enumerate() {
+            known.insert((0, start * m + j as u64), h.clone());
+            set.insert(start * m + j as u64);
+        }
+        for lv in 0..log_m {
+            level = level.chunks(2).map(|c| b2s(&[&c[0], &c[1]])).collect();
+            for (j, h) in level.iter().enumerate() {
+                known.insert((lv + 1, (start * m >> (lv + 1)) + j as u64), h.clone());
+            }
+        }
+        let (mut idx, mut h) = (*start, level[0].clone());
+        for (o, sib) in path.iter().enumerate() {
+            let lv = log_m + o as u32;
+            known.insert((lv, idx ^ 1), sib.clone());
+            h = if idx & 1 == 0 { b2s(&[&h, sib]) } else { b2s(&[sib, &h]) };
+            idx >>= 1;
+            known.insert((lv + 1, idx), h.clone());
+        }
+    }
+    let mut out = vec![];
+    for lv in 0..depth {
+        for &i in &set {
+            if !set.contains(&(i ^ 1)) {
+                out.extend_from_slice(&known[&(lv, i ^ 1)]);
+            }
+        }
+        set = set.iter().map(|i| i >> 1).collect();
+    }
+    out
+}
+
+fn vector_onetx(v: &VecCtx) -> (Built, Vec<(String, usize)>) {
+    let (pf, k, log_n) = (v.pf, v.k, v.log_n);
+    let n_resp = v.responses.len();
+    let rec = |j: usize, off: usize, len: usize| &v.pl[v.q_base + j * v.stride + off..v.q_base + j * v.stride + off + len];
+
+    // ---- payload sections ----
+    let mut payload = v.pl[..v.q_base].to_vec();
+    payload.extend_from_slice(v.ctx);
+    let rel = |payload: &Vec<u8>| payload.len() - v.q_base; // offsets as seen by g.read (base = q_base)
+    let mut leaf_sec = [0usize; 4];
+    let mut tree_sib = vec![];
+    for t in 0..4 {
+        let len = 4 * v.n_cols[t];
+        leaf_sec[t] = rel(&payload);
+        let mut openings = vec![];
+        for j in 0..k {
+            let leaf = rec(j, v.ql.leaf[t], len).to_vec();
+            payload.extend_from_slice(&leaf);
+            let path: Vec<Vec<u8>> = rec(j, v.ql.path[t], 32 * log_n as usize).chunks(32).map(|c| c.to_vec()).collect();
+            openings.push((v.queries[j] as u64, vec![leaf], path));
+        }
+        let sib = multi_siblings(&openings, 0, log_n);
+        tree_sib.push((rel(&payload), sib.len()));
+        payload.extend_from_slice(&sib);
+    }
+    let mut coset_sec = vec![];
+    let mut fri_tree = vec![]; // (siblings offset, len, depth, shift param, log_m, leaf_len)
+    let mut shift = 0u32;
+    for (l, &step) in v.steps.iter().enumerate() {
+        let n = 1usize << step;
+        let packed = step > 1 && log_n - shift >= 2;
+        let (leaf_len, log_m, depth) = if packed { (64, step - 2, log_n - shift - 2) } else { (16, step, log_n - shift) };
+        coset_sec.push(rel(&payload));
+        let mut openings = vec![];
+        for j in 0..k {
+            let coset = rec(j, v.ql.fri_witness[l], 16 * n).to_vec();
+            payload.extend_from_slice(&coset);
+            let plen = 32 * (log_n - shift - step) as usize;
+            let path: Vec<Vec<u8>> = rec(j, v.ql.fri_path[l], plen).chunks(32).map(|c| c.to_vec()).collect();
+            let leaves: Vec<Vec<u8>> = coset.chunks(leaf_len).map(|c| c.to_vec()).collect();
+            openings.push(((v.queries[j] >> (shift + step)) as u64, leaves, path));
+        }
+        let sib = multi_siblings(&openings, log_m, depth);
+        fri_tree.push((rel(&payload), sib.len(), depth, shift + step, log_m, leaf_len));
+        payload.extend_from_slice(&sib);
+        shift += step;
+    }
+
+    // ---- DEEP weight layout: for each group, contiguous leaf-position spans per tree ----
+    // parts: (group, tree, lo, span, gather indices into the response-power vector)
+    let mut parts: Vec<(usize, usize, usize, usize, Vec<u8>)> = vec![];
+    for gi in 0..v.n_groups {
+        for t in 0..4 {
+            let members: Vec<(usize, usize)> = v
+                .responses
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.group == gi && r.trace == t)
+                .map(|(i, r)| (v.leaf_pos[t][r.col], i))
+                .collect();
+            if members.is_empty() {
+                continue;
+            }
+            let lo = members.iter().map(|m| m.0).min().unwrap();
+            let hi = members.iter().map(|m| m.0).max().unwrap();
+            let mut idx = vec![u16::MAX; hi - lo + 1];
+            for (p, i) in &members {
+                assert_eq!(idx[p - lo], u16::MAX, "column sampled twice at one point");
+                idx[p - lo] = *i as u16;
+            }
+            parts.push((gi, t, lo, hi - lo + 1, idx.iter().flat_map(|i| i.to_le_bytes()).collect()));
+        }
+    }
+
+    // ---- script ----
+    let mut g = v.g_setup.clone();
+    g.base = v.q_base;
+    g.mark("setup");
+    define_m31_tower(&mut g);
+    g.data(v.digest);
+    g.name("T");
+    g.read(0, v.ctx.len());
+    g.blake();
+    g.take("T");
+    g.check("context digest");
+    g.read(0, 32);
+    g.name("root");
+    // Response weights p0 * oqc^i, then per part: gather into leaf order and scale by d_g.
+    g.read(v.c_oqc, 16);
+    g.num(n_resp as i64);
+    g.op(OpFieldPowers, 2, Some(16 * n_resp));
+    g.data(&eq_([0, 0, P - 2, 0]));
+    g.num(1);
+    g.num(n_resp as i64);
+    g.op(OpFieldDot, 4, Some(16 * n_resp));
+    g.name("PW");
+    for (gi, t, _, span, idx) in &parts {
+        g.pick("PW");
+        g.data(idx);
+        g.num(16);
+        g.op(OpGather, 3, Some(16 * span));
+        g.read(v.c_groups + 80 * gi, 16);
+        g.num(1);
+        g.num(*span as i64);
+        g.op(OpFieldDot, 4, Some(16 * span));
+        g.name(&format!("W{gi}_{t}"));
+    }
+    g.drop_slot("PW");
+    for gi in 0..v.n_groups {
+        g.read(v.c_groups + 80 * gi, 48);
+        if gi > 0 {
+            g.cat();
+        }
+    }
+    g.name("DEF");
+    for field in [48, 64] {
+        for gi in 0..v.n_groups {
+            g.read(v.c_groups + 80 * gi + field, 16);
+            if gi > 0 || field == 64 {
+                g.cat();
+            }
+        }
+    }
+    g.name("AB");
+    for l in 0..v.steps.len() {
+        let name = format!("fa{l}_0");
+        let i = v.alpha_index.iter().position(|n| *n == name).unwrap();
+        g.read(v.c_alpha + 16 * i, 16);
+        g.name(&name);
+    }
+    g.mark("query prologue");
+
+    let n_tw: usize = v.steps.iter().map(|s| (1usize << s) - 1).sum();
+    // With fold step 1 everywhere, layer l needs bit l of the query: keep the bits from the point walk.
+    let cache = v.steps.iter().all(|&s| s == 1);
+    let n_layers = v.steps.len() as u32;
+    let cond_bit = |g: &mut G, i: u32, keep: bool| {
+        g.bit("q", i);
+        if keep {
+            g.name(&format!("b{i}"));
+            g.take("P");
+            g.name("P");
+            g.pick(&format!("b{i}"));
+        }
+    };
+    for j in 0..k {
+        g.read(v.c_pos + 4 * j, 4);
+        g.name("q");
+        g.data(&ept(gen_pt(log_n + 1)));
+        g.name("P");
+        for i in 1..log_n {
+            cond_bit(&mut g, i, cache && i < n_layers);
+            g.iff(|g| {
+                g.take("P");
+                g.data(&ept(gen_pt(i)));
+                g.f(OpFieldMul);
+                g.name("P");
+            });
+        }
+        cond_bit(&mut g, 0, cache);
+        g.iff(|g| conj_top(g, "P"));
+        g.mark("query point");
+
+        // DEEP: den_g = d qx - e qy - f; r = 1/den; S'_g = d_g * sum p0 oqc^i s_i;
+        // fri_input = qy * sum a r + sum b r - sum S' r.
+        g.pick("P");
+        g.substr(0, 4);
+        g.data(&e4(0));
+        g.pick("P");
+        g.substr(4, 8);
+        g.f(OpFieldSub);
+        g.cat();
+        g.data(&e4(P - 1));
+        g.cat();
+        g.name("v3");
+        g.pick("DEF");
+        g.take("v3");
+        g.num(3);
+        g.num(v.n_groups as i64);
+        g.op(OpFieldDot, 4, Some(16 * v.n_groups));
+        g.num(v.n_groups as i64);
+        g.op(OpFieldBatchInv, 2, Some(16 * v.n_groups));
+        g.name("R");
+        for gi in 0..v.n_groups {
+            let mine: Vec<_> = parts.iter().filter(|p| p.0 == gi).collect();
+            for (n, (_, t, lo, span, _)) in mine.iter().enumerate() {
+                g.pick(&format!("W{gi}_{t}"));
+                g.read(leaf_sec[*t] + j * 4 * v.n_cols[*t] + 4 * lo, 4 * span);
+                g.num(*span as i64);
+                g.num(1);
+                g.op(OpFieldDot, 4, Some(16));
+                if n > 0 {
+                    g.f(OpFieldAdd);
+                }
+            }
+            if gi > 0 {
+                g.cat();
+            }
+        }
+        g.name("S");
+        g.pick("AB");
+        g.take("S");
+        g.cat();
+        g.pick("R");
+        g.num(v.n_groups as i64);
+        g.num(3);
+        g.op(OpFieldDot, 4, Some(48));
+        g.pick("P");
+        g.substr(4, 8);
+        g.data(&[e4(1), e4(P - 1)].concat());
+        g.cat();
+        g.num(3);
+        g.num(1);
+        g.op(OpFieldDot, 4, Some(16));
+        g.name("cur");
+        g.drop_slot("R");
+        g.mark("DEEP quotient");
+
+        // FRI pass 1: walk the folding points, collect every twiddle denominator, invert once.
+        g.num(0);
+        g.name("TD");
+        g.take("P");
+        g.name("B");
+        let (mut shift, mut n_doubles) = (0u32, 0u32);
+        for (l, &step) in v.steps.iter().enumerate() {
+            if l == 0 {
+                match cache {
+                    true => g.pick("b0"),
+                    false => g.bit("q", 0),
+                }
+                g.iff(|g| conj_top(g, "B"));
+                for i in 1..step {
+                    g.bit("q", i);
+                    g.iff(|g| {
+                        g.take("B");
+                        g.data(&ept(conj(gen_pt(i))));
+                        g.f(OpFieldMul);
+                        g.name("B");
+                    });
+                }
+            } else {
+                for _ in 0..n_doubles {
+                    g.take("B");
+                    g.op(OpDup, 0, Some(8));
+                    g.f(OpFieldMul);
+                    g.name("B");
+                }
+                for i in 0..step {
+                    match cache {
+                        true => g.pick(&format!("b{}", shift + i)),
+                        false => g.bit("q", shift + i),
+                    }
+                    g.iff(|g| {
+                        g.take("B");
+                        g.data(&ept(conj(gen_pt(i + 1))));
+                        g.f(OpFieldMul);
+                        g.name("B");
+                    });
+                }
+            }
+            n_doubles = if l == 0 { step - 1 } else { step };
+            emit_twiddle_denominators(&mut g, step, l == 0);
+            g.take("TD");
+            g.swap();
+            g.cat();
+            g.name("TD");
+            g.swap(); // keep B on top for the branch-neutral point updates
+            shift += step;
+        }
+        g.drop_slot("B");
+        g.take("TD");
+        g.num(n_tw as i64);
+        g.op(OpFieldBatchInv, 2, Some(4 * n_tw));
+        g.name("TWI");
+        g.mark("FRI points + batch-inverted twiddles");
+
+        // FRI pass 2: one OpFieldFold per layer (checks the opened value, folds the coset).
+        let (mut shift, mut off) = (0u32, 0usize);
+        for (l, &step) in v.steps.iter().enumerate() {
+            let n = 1usize << step;
+            g.read(coset_sec[l] + j * 16 * n, 16 * n);
+            g.pick("TWI");
+            if !(off == 0 && n - 1 == n_tw) {
+                g.substr(4 * off, 4 * (off + n - 1));
+            }
+            g.pick(&format!("fa{l}_0"));
+            g.take("cur");
+            if cache {
+                g.take(&format!("b{shift}"));
+            } else {
+                g.pick("q");
+                if shift > 0 {
+                    g.num(1i64 << shift);
+                    g.op(OpDiv, 2, Some(0));
+                }
+                g.num(1i64 << step);
+                g.op(OpMod, 2, Some(0));
+            }
+            g.op(OpFieldFold, 5, Some(16));
+            g.name("cur");
+            off += n - 1;
+            shift += step;
+        }
+        g.read(v.c_last, 16);
+        g.take("cur");
+        g.check("FRI last layer");
+        g.drop_slot("TWI");
+        g.drop_slot("q");
+        g.mark("FRI folds");
+    }
+
+    // Merkle multi-proofs: one opcode per tree for all k queries.
+    if k > 0 {
+        for t in 0..4 {
+            g.read(leaf_sec[t], k * 4 * v.n_cols[t]);
+            g.read(v.c_pos, 4 * k);
+            g.read(tree_sib[t].0, tree_sib[t].1);
+            match t {
+                0 => g.pick("root"),
+                _ => g.read(v.c_trace + 32 * (t - 1), 32),
+            }
+            g.num(log_n as i64);
+            g.num(0);
+            g.num(0);
+            g.num(1);
+            g.op(OpMerkleMulti, 8, None);
+        }
+        for (l, &(sib_off, sib_len, depth, shift_param, log_m, _)) in fri_tree.iter().enumerate() {
+            let n = 1usize << v.steps[l];
+            g.read(coset_sec[l], k * 16 * n);
+            g.read(v.c_pos, 4 * k);
+            g.read(sib_off, sib_len);
+            g.read(v.c_fri + 32 * l, 32);
+            g.num(depth as i64);
+            g.num(shift_param as i64);
+            g.num(log_m as i64);
+            g.num(1);
+            g.op(OpMerkleMulti, 8, None);
+        }
+    }
+    g.mark("Merkle multi-proofs (all queries)");
+    g.base = 0;
+    drop_all(&mut g);
+    g.num(1);
+    g.mark("end");
+    let _ = pf;
+    let marks = g.marks.clone();
+    (Built { redeem: g.s, payload, checks: g.checks }, marks)
+}
+
+/// Same points as `emit_twiddles`, but leaves the (not yet inverted) denominators concatenated in
+/// fold order (round by round, ascending index) as one blob on top of the stack.
+fn emit_twiddle_denominators(g: &mut G, step: u32, circle: bool) {
+    if circle && step == 1 {
+        g.pick("B");
+        g.substr(4, 8);
+        return;
+    }
+    let log = if circle { step - 1 } else { step };
+    let n_pts = 1usize << (log - 1);
+    let generator = gen_pt(log);
+    g.pick("B");
+    g.name("hc0");
+    for i in 1..n_pts {
+        g.pick(&format!("hc{}", i - 1));
+        g.data(&ept(generator));
+        g.f(OpFieldMul);
+        g.name(&format!("hc{i}"));
+    }
+    let bits = log - 1;
+    let mut order: Vec<String> = vec![];
+    let mut fold = 0;
+    if circle {
+        for m in 0..n_pts {
+            g.pick(&format!("hc{}", rev_inv(m, bits)));
+            g.substr(4, 8);
+            g.name(&format!("tw0_{}", 2 * m));
+            g.data(&e4(0));
+            g.pick(&format!("tw0_{}", 2 * m));
+            g.f(OpFieldSub);
+            g.name(&format!("tw0_{}", 2 * m + 1));
+            order.push(format!("tw0_{}", 2 * m));
+            order.push(format!("tw0_{}", 2 * m + 1));
+        }
+        fold = 1;
+    }
+    for m in 0..n_pts {
+        g.pick(&format!("hc{}", rev_inv(m, bits)));
+        g.substr(0, 4);
+        g.name(&format!("x{m}"));
+    }
+    let mut xs: Vec<String> = (0..n_pts).map(|m| format!("x{m}")).collect();
+    let folds = if circle { step - 1 } else { step };
+    for f in 0..folds {
+        for (j, x) in xs.iter().enumerate() {
+            g.pick(x);
+            let name = format!("tw{}_{j}", fold + f as usize);
+            g.name(&name);
+            order.push(name);
+        }
+        if f != folds - 1 {
+            let next: Vec<String> = xs.iter().step_by(2).map(|x| format!("{x}d")).collect();
+            for (x, nx) in xs.iter().step_by(2).zip(&next) {
+                g.pick(x);
+                g.op(OpDup, 0, Some(4));
+                g.f(OpFieldMul);
+                g.op(OpDup, 0, Some(4));
+                g.f(OpFieldAdd);
+                g.data(&e4(1));
+                g.f(OpFieldSub);
+                g.name(nx);
+            }
+            for x in &xs {
+                g.drop_slot(x);
+            }
+            xs = next;
+        }
+    }
+    for x in &xs {
+        g.drop_slot(x);
+    }
+    for i in 0..n_pts {
+        g.drop_slot(&format!("hc{i}"));
+    }
+    for (i, name) in order.iter().enumerate() {
+        g.take(name);
+        if i > 0 {
+            g.cat();
+        }
     }
 }
 
@@ -2332,9 +2875,12 @@ fn onetx_measure() {
     // Negative controls on the largest k: a record byte, a context byte, a setup-payload byte.
     let (k, built) = b.onetx.last().unwrap();
     if *k > 0 {
+        let n = built.payload.len();
         for (what, at) in [
-            ("last record (FRI witness area)", q_base + ctx_len + (k - 1) * stride + stride - 40),
-            ("first record (trace leaf)", q_base + ctx_len + 3),
+            ("end of payload (last FRI siblings or record)", n - 40),
+            ("first record / first trace leaf", q_base + ctx_len + 3),
+            ("middle of the query data", q_base + ctx_len + (n - q_base - ctx_len) / 2),
+            ("query data at 3/4", q_base + ctx_len + 3 * (n - q_base - ctx_len) / 4),
             ("context", q_base + 40),
             ("setup payload", 20),
         ] {

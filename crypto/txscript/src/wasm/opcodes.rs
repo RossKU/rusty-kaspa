@@ -268,7 +268,7 @@ pub enum Opcodes {
     OpFieldHorner = 0xe5,
     OpFieldFold = 0xe6,
     OpMerkleMulti = 0xe7,
-    OpUnknown232 = 0xe8,
+    OpGather = 0xe8,
     OpUnknown233 = 0xe9,
     OpUnknown234 = 0xea,
     OpUnknown235 = 0xeb,

@@ -8,9 +8,9 @@ const DEFINE_UNITS_PER_BYTE: u64 = 20;
 /// arithmetic, where `base_muls` is the number of base-field multiplications of one element step at its
 /// tower level (QM31 x QM31 = 25, QM31 x M31 = 4) and `mul_price` the scalar base multiplication price
 /// (80 for moduli <= 2^32), so wider bases pay proportionally. Constants: see phase2 REPORT (task 1).
-pub const VEC_FIXED: u64 = 1000;
-pub const VEC_PER_ELEMENT: u64 = 20;
-pub const VEC_PER_BASE_MUL: u64 = 4;
+pub const VEC_FIXED: u64 = 2400;
+pub const VEC_PER_ELEMENT: u64 = 10;
+pub const VEC_PER_BASE_MUL: u64 = 44;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum VecOp {

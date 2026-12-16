@@ -4885,7 +4885,7 @@
     "1",
     "IF 0xe8 ELSE 1 ENDIF",
     "",
-    "BAD_OPCODE"
+    "INVALID_STACK_OPERATION"
   ],
   [
     "1",

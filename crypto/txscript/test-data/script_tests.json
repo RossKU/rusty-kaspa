@@ -4843,7 +4843,7 @@
     "1",
     "IF 0xe1 ELSE 1 ENDIF",
     "",
-    "BAD_OPCODE"
+    "INVALID_STACK_OPERATION"
   ],
   [
     "1",
@@ -4855,31 +4855,31 @@
     "1",
     "IF 0xe3 ELSE 1 ENDIF",
     "",
-    "BAD_OPCODE"
+    "INVALID_STACK_OPERATION"
   ],
   [
     "1",
     "IF 0xe4 ELSE 1 ENDIF",
     "",
-    "BAD_OPCODE"
+    "INVALID_STACK_OPERATION"
   ],
   [
     "1",
     "IF 0xe5 ELSE 1 ENDIF",
     "",
-    "BAD_OPCODE"
+    "INVALID_STACK_OPERATION"
   ],
   [
     "1",
     "IF 0xe6 ELSE 1 ENDIF",
     "",
-    "BAD_OPCODE"
+    "INVALID_STACK_OPERATION"
   ],
   [
     "1",
     "IF 0xe7 ELSE 1 ENDIF",
     "",
-    "BAD_OPCODE"
+    "INVALID_STACK_OPERATION"
   ],
   [
     "1",

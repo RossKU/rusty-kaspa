@@ -6,6 +6,12 @@ pub mod covenants;
 mod data_stack;
 pub mod error;
 mod field;
+
+/// Vector-opcode price constants (phase-2 prototype).
+pub mod field_prices {
+    pub use crate::field::{VEC_FIXED, VEC_PER_BASE_MUL, VEC_PER_ELEMENT};
+    pub use crate::opcodes::MERKLE_MULTI_FIXED_UNITS;
+}
 pub mod hex;
 pub mod opcodes;
 pub mod result;

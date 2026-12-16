@@ -3,6 +3,29 @@ use num_bigint::BigUint;
 
 const DEFINE_UNITS_PER_BYTE: u64 = 20;
 
+/// Vector opcode prices (script units). Every vector opcode charges
+/// `VEC_FIXED + elements * (VEC_PER_ELEMENT + VEC_PER_BASE_MUL * base_muls * mul_price / 80)` before any
+/// arithmetic, where `base_muls` is the number of base-field multiplications of one element step at its
+/// tower level (QM31 x QM31 = 25, QM31 x M31 = 4) and `mul_price` the scalar base multiplication price
+/// (80 for moduli <= 2^32), so wider bases pay proportionally. Constants: see phase2 REPORT (task 1).
+pub const VEC_FIXED: u64 = 1000;
+pub const VEC_PER_ELEMENT: u64 = 20;
+pub const VEC_PER_BASE_MUL: u64 = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum VecOp {
+    /// lens = [a, b], counts = [n, m]
+    Dot,
+    /// lens = [v], counts = [n]
+    BatchInv,
+    /// lens = [x], counts = [n]
+    Powers,
+    /// lens = [c, x], counts = [n]
+    Horner,
+    /// lens = [values, twiddles, alpha, expected], counts = []
+    Fold,
+}
+
 #[derive(Clone, Copy)]
 pub enum FieldOp {
     Add,
@@ -53,6 +76,56 @@ impl Field {
         match &self.0 {
             Inner::Small(t) => t.apply(op, a, b),
             Inner::Big(t) => t.apply(op, a, b),
+        }
+    }
+
+    /// Units for a vector opcode, computed from operand sizes only (validated, no field arithmetic).
+    pub fn vec_units(&self, op: VecOp, lens: &[usize], counts: &[usize]) -> Result<u64, TxScriptError> {
+        match &self.0 {
+            Inner::Small(t) => t.vec_units(op, lens, counts),
+            Inner::Big(t) => t.vec_units(op, lens, counts),
+        }
+    }
+
+    /// `m` inner products of length `n`: row r of `a` (m*n elements) against `b` (n elements).
+    pub fn dot(&self, a: &[u8], b: &[u8], n: usize, m: usize) -> Result<Vec<u8>, TxScriptError> {
+        match &self.0 {
+            Inner::Small(t) => t.dot(a, b, n, m),
+            Inner::Big(t) => t.dot(a, b, n, m),
+        }
+    }
+
+    /// Elementwise inverses of `n` packed elements (one field inversion, Montgomery's trick).
+    pub fn batch_inv(&self, v: &[u8], n: usize) -> Result<Vec<u8>, TxScriptError> {
+        match &self.0 {
+            Inner::Small(t) => t.batch_inv(v, n),
+            Inner::Big(t) => t.batch_inv(v, n),
+        }
+    }
+
+    /// `x^0, x^1, ..., x^(n-1)` packed.
+    pub fn powers(&self, x: &[u8], n: usize) -> Result<Vec<u8>, TxScriptError> {
+        match &self.0 {
+            Inner::Small(t) => t.powers(x, n),
+            Inner::Big(t) => t.powers(x, n),
+        }
+    }
+
+    /// `sum_i c_i x^i` for `n` packed coefficients.
+    pub fn horner(&self, c: &[u8], x: &[u8], n: usize) -> Result<Vec<u8>, TxScriptError> {
+        match &self.0 {
+            Inner::Small(t) => t.horner(c, x, n),
+            Inner::Big(t) => t.horner(c, x, n),
+        }
+    }
+
+    /// One FRI-style fold of `values` (2^s elements of the width of `expected`), after checking
+    /// `values[pos] == expected`. Round r folds pairs (e, o) to (e + o) + alpha^(2^r) * (e - o) * t,
+    /// with the twiddles of all rounds concatenated (2^(s-1) + ... + 1 = 2^s - 1 elements).
+    pub fn fold(&self, values: &[u8], twiddles: &[u8], alpha: &[u8], expected: &[u8], pos: usize) -> Result<Vec<u8>, TxScriptError> {
+        match &self.0 {
+            Inner::Small(t) => t.fold(values, twiddles, alpha, expected, pos),
+            Inner::Big(t) => t.fold(values, twiddles, alpha, expected, pos),
         }
     }
 }
@@ -328,6 +401,251 @@ impl<B: Base> Tower<B> {
     }
 }
 
+
+/// Vector operations on flat coefficient buffers (no per-element allocation).
+impl<B: Base> Tower<B> {
+    fn mul_count(&self, t: usize) -> u64 {
+        let c = self.levels[..t].iter().fold(1u128, |c, (k, terms)| c.saturating_mul((k * k + (k - 1) * terms.len()) as u128));
+        u64::try_from(c).unwrap_or(u64::MAX)
+    }
+
+    /// Base multiplications for x (level tx) times y (level ty): a subfield operand multiplies each
+    /// of its-level coordinate of the other operand.
+    fn mixed_count(&self, tx: usize, ty: usize) -> u64 {
+        let (hi, lo) = if tx >= ty { (tx, ty) } else { (ty, tx) };
+        let ratio = (self.degree(hi) / self.degree(lo)) as u64;
+        ratio.saturating_mul(self.mul_count(lo))
+    }
+
+    fn degree(&self, t: usize) -> usize {
+        self.levels[..t].iter().fold(1usize, |d, (k, _)| d.saturating_mul(*k))
+    }
+
+    fn elem_units(&self, base_muls: u64) -> u64 {
+        let (_, mul, _) = self.base.prices();
+        VEC_PER_ELEMENT.saturating_add(VEC_PER_BASE_MUL.saturating_mul(base_muls).saturating_mul(mul) / 80)
+    }
+
+    /// Split `len` bytes into `count` equal elements and return their tower level.
+    fn shape(&self, len: usize, count: usize) -> Result<(usize, usize), TxScriptError> {
+        if count == 0 || len % count != 0 {
+            return fail("vector length is not a multiple of the element count");
+        }
+        self.level(len / count)
+    }
+
+    fn vec_units(&self, op: VecOp, lens: &[usize], counts: &[usize]) -> Result<u64, TxScriptError> {
+        let elems = |n: usize, per: u64| (n as u64).saturating_mul(per);
+        let body = match op {
+            VecOp::Dot => {
+                let (n, m) = (counts[0], counts[1]);
+                let (ta, _) = self.shape(lens[0], n.checked_mul(m).ok_or(TxScriptError::InvalidState("dot size".into()))?)?;
+                let (tb, _) = self.shape(lens[1], n)?;
+                elems(n.saturating_mul(m), self.elem_units(self.mixed_count(ta, tb)))
+            }
+            VecOp::BatchInv => {
+                let n = counts[0];
+                let (t, d) = self.shape(lens[0], n)?;
+                let inv = self.units(FieldOp::Inv, self.bytes(d))?;
+                elems(n, self.elem_units(3 * self.mul_count(t))).saturating_add(inv)
+            }
+            VecOp::Powers => {
+                let n = counts[0];
+                let (t, _) = self.level(lens[0])?;
+                elems(n, self.elem_units(self.mul_count(t)))
+            }
+            VecOp::Horner => {
+                let n = counts[0];
+                let (tc, _) = self.shape(lens[0], n)?;
+                let (tx, _) = self.level(lens[1])?;
+                let t = tc.max(tx);
+                elems(n, self.elem_units(self.mixed_count(t, tx)))
+            }
+            VecOp::Fold => {
+                let (te, _) = self.level(lens[3])?;
+                let n = lens[0] / lens[3].max(1);
+                if lens[0] % lens[3].max(1) != 0 || n < 2 || !n.is_power_of_two() {
+                    return fail("fold needs 2^s values of the width of the expected value");
+                }
+                let (tt, _) = self.shape(lens[1], n - 1)?;
+                let (ta, _) = self.level(lens[2])?;
+                let t = te.max(tt).max(ta);
+                let per = self.mixed_count(t, tt).saturating_add(self.mixed_count(t, ta));
+                let rounds = n.trailing_zeros() as u64;
+                elems(n - 1, self.elem_units(per)).saturating_add(rounds.saturating_mul(self.elem_units(self.mul_count(ta))))
+            }
+        };
+        Ok(VEC_FIXED.saturating_add(body))
+    }
+
+    fn decode_flat(&self, bytes: &[u8], count: usize) -> Result<(usize, usize, Vec<B::E>), TxScriptError> {
+        let (t, d) = self.shape(bytes.len(), count)?;
+        let w = bytes.len() / count;
+        let mut out = Vec::with_capacity(d.saturating_mul(count));
+        for chunk in bytes.chunks(w) {
+            out.extend(self.decode(chunk, d)?);
+        }
+        Ok((t, d, out))
+    }
+
+    fn encode_flat(&self, e: &[B::E], d: usize) -> Vec<u8> {
+        let mut out = vec![];
+        for c in e.chunks(d) {
+            out.extend(self.encode(c));
+        }
+        out
+    }
+
+    /// out (degree of max level) = x * y where x, y may sit at different tower levels.
+    fn mul_mixed(&self, (tx, x): (usize, &[B::E]), (ty, y): (usize, &[B::E]), out: &mut [B::E], scratch: &mut [B::E]) {
+        let ((th, h), (tl, l)) = if tx >= ty { ((tx, x), (ty, y)) } else { ((ty, y), (tx, x)) };
+        if th == tl {
+            self.mul_into(th, h, l, out, scratch);
+            return;
+        }
+        let dl = l.len();
+        for (o, c) in out.chunks_mut(dl).zip(h.chunks(dl)) {
+            self.mul_into(tl, c, l, o, scratch);
+        }
+    }
+
+    fn add_into(&self, acc: &mut [B::E], x: &[B::E]) {
+        acc.iter_mut().zip(x).for_each(|(a, b)| *a = self.base.add(a, b));
+    }
+
+    fn sub_into(&self, acc: &mut [B::E], x: &[B::E]) {
+        acc.iter_mut().zip(x).for_each(|(a, b)| *a = self.base.sub(a, b));
+    }
+
+    fn dot(&self, a: &[u8], b: &[u8], n: usize, m: usize) -> Result<Vec<u8>, TxScriptError> {
+        let (ta, da, av) = self.decode_flat(a, n.checked_mul(m).ok_or(TxScriptError::InvalidState("dot size".into()))?)?;
+        let (tb, db, bv) = self.decode_flat(b, n)?;
+        let (t, d) = if ta >= tb { (ta, da) } else { (tb, db) };
+        let zero = self.base.zero();
+        let mut out = vec![zero.clone(); d * m];
+        let mut prod = vec![zero.clone(); d];
+        let mut scratch = vec![zero; 4 * d];
+        let _ = t;
+        for r in 0..m {
+            let acc = &mut out[r * d..(r + 1) * d];
+            for i in 0..n {
+                let x = &av[(r * n + i) * da..(r * n + i + 1) * da];
+                let y = &bv[i * db..(i + 1) * db];
+                self.mul_mixed((ta, x), (tb, y), &mut prod, &mut scratch);
+                self.add_into(acc, &prod);
+            }
+        }
+        Ok(self.encode_flat(&out, d))
+    }
+
+    fn batch_inv(&self, v: &[u8], n: usize) -> Result<Vec<u8>, TxScriptError> {
+        let (t, d, x) = self.decode_flat(v, n)?;
+        let zero = self.base.zero();
+        let mut scratch = vec![zero.clone(); 4 * d];
+        let mut prefix = vec![zero.clone(); d * n];
+        prefix[..d].clone_from_slice(&x[..d]);
+        for i in 1..n {
+            let (done, rest) = prefix.split_at_mut(i * d);
+            self.mul_into(t, &done[(i - 1) * d..], &x[i * d..(i + 1) * d], &mut rest[..d], &mut scratch);
+        }
+        let mut inv = self.inv(t, &prefix[(n - 1) * d..]).ok_or(TxScriptError::InvalidState("batch inverse of zero".into()))?;
+        let mut out = vec![zero.clone(); d * n];
+        let mut tmp = vec![zero; d];
+        for i in (0..n).rev() {
+            if i > 0 {
+                self.mul_into(t, &inv, &prefix[(i - 1) * d..i * d], &mut out[i * d..(i + 1) * d], &mut scratch);
+                self.mul_into(t, &inv, &x[i * d..(i + 1) * d], &mut tmp, &mut scratch);
+                inv.clone_from_slice(&tmp);
+            } else {
+                out[..d].clone_from_slice(&inv);
+            }
+        }
+        Ok(self.encode_flat(&out, d))
+    }
+
+    fn powers(&self, x: &[u8], n: usize) -> Result<Vec<u8>, TxScriptError> {
+        let (t, d, xv) = self.decode_flat(x, 1)?;
+        let zero = self.base.zero();
+        let mut out = vec![zero.clone(); d * n];
+        let mut scratch = vec![zero; 4 * d];
+        if n > 0 {
+            out[0] = self.base.one();
+        }
+        for i in 1..n {
+            let (done, rest) = out.split_at_mut(i * d);
+            self.mul_into(t, &done[(i - 1) * d..], &xv, &mut rest[..d], &mut scratch);
+        }
+        Ok(self.encode_flat(&out, d))
+    }
+
+    fn horner(&self, c: &[u8], x: &[u8], n: usize) -> Result<Vec<u8>, TxScriptError> {
+        let (tc, dc, cv) = self.decode_flat(c, n)?;
+        let (tx, dx, xv) = self.decode_flat(x, 1)?;
+        let (t, d) = if tc >= tx { (tc, dc) } else { (tx, dx) };
+        let zero = self.base.zero();
+        let mut acc = vec![zero.clone(); d];
+        let mut tmp = vec![zero.clone(); d];
+        let mut scratch = vec![zero; 4 * d];
+        for i in (0..n).rev() {
+            self.mul_mixed((t, &acc), (tx, &xv), &mut tmp, &mut scratch);
+            acc.clone_from_slice(&tmp);
+            self.add_into(&mut acc[..dc], &cv[i * dc..(i + 1) * dc]);
+        }
+        Ok(self.encode_flat(&acc, d))
+    }
+
+    fn fold(&self, values: &[u8], twiddles: &[u8], alpha: &[u8], expected: &[u8], pos: usize) -> Result<Vec<u8>, TxScriptError> {
+        let w = expected.len();
+        let n = if w == 0 { 0 } else { values.len() / w };
+        if w == 0 || values.len() % w != 0 || n < 2 || !n.is_power_of_two() {
+            return fail("fold needs 2^s values of the width of the expected value");
+        }
+        if pos >= n {
+            return fail("fold position outside the coset");
+        }
+        let (te, de, vv) = self.decode_flat(values, n)?;
+        self.decode(expected, de)?;
+        if values[pos * w..(pos + 1) * w] != *expected {
+            return fail("fold: the opened value differs from the expected value");
+        }
+        let (tt, dt, tw) = self.decode_flat(twiddles, n - 1)?;
+        let (ta, da, mut a) = self.decode_flat(alpha, 1)?;
+        let t = te.max(tt).max(ta);
+        let d = self.degree(t);
+        let zero = self.base.zero();
+        let mut cur = vec![zero.clone(); d * n];
+        for i in 0..n {
+            cur[i * d..i * d + de].clone_from_slice(&vv[i * de..(i + 1) * de]);
+        }
+        let mut diff = vec![zero.clone(); d];
+        let mut p1 = vec![zero.clone(); d];
+        let mut p2 = vec![zero.clone(); d];
+        let mut asq = vec![zero.clone(); da];
+        let mut scratch = vec![zero; 4 * d];
+        let (mut len, mut off) = (n, 0usize);
+        while len > 1 {
+            for j in 0..len / 2 {
+                let (e, o) = (cur[2 * j * d..(2 * j + 1) * d].to_vec(), &cur[(2 * j + 1) * d..(2 * j + 2) * d]);
+                diff.clone_from_slice(&e);
+                self.sub_into(&mut diff, o);
+                self.mul_mixed((t, &diff), (tt, &tw[(off + j) * dt..(off + j + 1) * dt]), &mut p1, &mut scratch);
+                self.mul_mixed((t, &p1), (ta, &a), &mut p2, &mut scratch);
+                let mut sum = e;
+                self.add_into(&mut sum, o);
+                self.add_into(&mut sum, &p2);
+                cur[j * d..(j + 1) * d].clone_from_slice(&sum);
+            }
+            off += len / 2;
+            len /= 2;
+            if len > 1 {
+                self.mul_into(ta, &a, &a, &mut asq, &mut scratch);
+                a.clone_from_slice(&asq);
+            }
+        }
+        Ok(self.encode_flat(&cur[..d], d))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -363,6 +681,153 @@ mod tests {
             }
         }
         assert_eq!(vectors.as_array().unwrap().len(), 480);
+    }
+
+
+    // ----- vector opcodes: equivalence with the scalar path and edge cases -----
+
+    fn scalar_dot(f: &Field, a: &[Vec<u8>], b: &[Vec<u8>]) -> Vec<u8> {
+        let w = a[0].len().max(b[0].len());
+        let mut acc = vec![0u8; w];
+        let zero = f.apply(FieldOp::Sub, &acc, &acc).unwrap();
+        acc = zero;
+        for (x, y) in a.iter().zip(b) {
+            acc = f.apply(FieldOp::Add, &acc, &f.apply(FieldOp::Mul, x, y).unwrap()).unwrap();
+        }
+        acc
+    }
+
+    struct TestField {
+        f: Field,
+        p: BigUint,
+        degrees: Vec<usize>,
+    }
+
+    fn test_fields() -> Vec<TestField> {
+        let mut out = vec![TestField { f: m31_tower(), p: BigUint::from(P), degrees: vec![1, 2, 4] }];
+        let g = BigUint::from(0xffff_ffff_0000_0001u64);
+        let gl = Field::define(&g.to_bytes_le(), &[&[2u8][..], &(0xffff_ffff_0000_0001u64 - 2).to_le_bytes(), &1u64.to_le_bytes()].concat()).unwrap();
+        out.push(TestField { f: gl, p: g, degrees: vec![1, 2] });
+        let p25519 = (BigUint::from(1u8) << 255u32) - 19u8;
+        let f = Field::define(&p25519.to_bytes_le(), &[&[2u8][..], &[2u8; 1], &[0; 63]].concat()).unwrap();
+        out.push(TestField { f, p: p25519, degrees: vec![1, 2] });
+        let gf2 = Field::define(&[2], &[8, 0x1b]).unwrap();
+        out.push(TestField { f: gf2, p: BigUint::from(2u8), degrees: vec![8] });
+        out
+    }
+
+    #[test]
+    fn vector_ops_match_scalar_ops() {
+        let mut rng = StdRng::seed_from_u64(1234);
+        for tf in test_fields() {
+            let (f, p) = (&tf.f, &tf.p);
+            for &da in &tf.degrees {
+                for &db in &tf.degrees {
+                    for (n, m) in [(1usize, 1usize), (3, 1), (7, 2), (16, 3)] {
+                        let a: Vec<Vec<u8>> = (0..n * m).map(|_| random_element(&mut rng, p, da)).collect();
+                        let b: Vec<Vec<u8>> = (0..n).map(|_| random_element(&mut rng, p, db)).collect();
+                        let got = f.dot(&a.concat(), &b.concat(), n, m).unwrap();
+                        let want: Vec<u8> = (0..m).flat_map(|r| scalar_dot(f, &a[r * n..(r + 1) * n], &b)).collect();
+                        assert_eq!(got, want, "dot p {p} da {da} db {db} n {n} m {m}");
+                    }
+                    // Horner with coefficients of degree da at a point of degree db.
+                    let n = 9;
+                    let c: Vec<Vec<u8>> = (0..n).map(|_| random_element(&mut rng, p, da)).collect();
+                    let x = random_element(&mut rng, p, db);
+                    let mut want = c[n - 1].clone();
+                    for i in (0..n - 1).rev() {
+                        want = f.apply(FieldOp::Add, &f.apply(FieldOp::Mul, &want, &x).unwrap(), &c[i]).unwrap();
+                    }
+                    let want = f.apply(FieldOp::Add, &want, &vec![0u8; want.len().max(x.len())][..want.len().max(x.len())]).unwrap();
+                    assert_eq!(f.horner(&c.concat(), &x, n).unwrap(), want, "horner p {p} da {da} db {db}");
+                }
+                // Powers and batch inversion at degree da.
+                let x = random_element(&mut rng, p, da);
+                let pw = f.powers(&x, 6).unwrap();
+                let w = x.len();
+                let mut cur = f.apply(FieldOp::Mul, &x, &f.apply(FieldOp::Inv, &x, &[]).unwrap_or_else(|_| x.clone())).unwrap();
+                if f.apply(FieldOp::Inv, &x, &[]).is_ok() {
+                    for i in 0..6 {
+                        assert_eq!(&pw[i * w..(i + 1) * w], cur.as_slice(), "powers p {p} d {da} i {i}");
+                        cur = f.apply(FieldOp::Mul, &cur, &x).unwrap();
+                    }
+                }
+                let v: Vec<Vec<u8>> = (0..13).map(|_| random_element(&mut rng, p, da)).filter(|e| f.apply(FieldOp::Inv, e, &[]).is_ok()).collect();
+                let inv = f.batch_inv(&v.concat(), v.len()).unwrap();
+                for (i, e) in v.iter().enumerate() {
+                    assert_eq!(&inv[i * w..(i + 1) * w], f.apply(FieldOp::Inv, e, &[]).unwrap().as_slice(), "batch inv p {p} d {da}");
+                }
+            }
+            // Fold: values at the widest degree, twiddles at the narrowest, alpha at the widest.
+            let (dv, dt) = (*tf.degrees.last().unwrap(), tf.degrees[0]);
+            for s in 1..=4u32 {
+                let n = 1usize << s;
+                let values: Vec<Vec<u8>> = (0..n).map(|_| random_element(&mut rng, p, dv)).collect();
+                let tw: Vec<Vec<u8>> = (0..n - 1).map(|_| random_element(&mut rng, p, dt)).collect();
+                let alpha = random_element(&mut rng, p, dv);
+                let (mut cur, mut a, mut off) = (values.clone(), alpha.clone(), 0);
+                while cur.len() > 1 {
+                    cur = (0..cur.len() / 2)
+                        .map(|j| {
+                            let (e, o) = (&cur[2 * j], &cur[2 * j + 1]);
+                            let t = f.apply(FieldOp::Mul, &f.apply(FieldOp::Sub, e, o).unwrap(), &tw[off + j]).unwrap();
+                            f.apply(FieldOp::Add, &f.apply(FieldOp::Add, e, o).unwrap(), &f.apply(FieldOp::Mul, &t, &a).unwrap()).unwrap()
+                        })
+                        .collect();
+                    off += cur.len();
+                    a = f.apply(FieldOp::Mul, &a, &a).unwrap();
+                }
+                let pos = (s as usize * 5) % n;
+                let got = f.fold(&values.concat(), &tw.concat(), &alpha, &values[pos], pos).unwrap();
+                assert_eq!(got, cur[0], "fold p {p} s {s}");
+                // The opened value must sit at `pos`.
+                let other = (pos + 1) % n;
+                if values[other] != values[pos] {
+                    assert!(f.fold(&values.concat(), &tw.concat(), &alpha, &values[other], pos).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vector_ops_reject_bad_lengths_and_values() {
+        let f = m31_tower();
+        let q = |s: u32| enc(&[s, s + 1, s + 2, s + 3]);
+        // dot: lengths must split into n (and m * n) valid elements.
+        assert!(f.dot(&[q(1), q(2)].concat(), &[0u8; 12], 2, 1).is_err(), "6-byte b elements");
+        assert!(f.dot(&[q(1), q(2)].concat(), &q(3), 2, 1).is_ok(), "QM31 x CM31 is a valid mix");
+        assert!(f.dot(&[0u8; 20], &enc(&[1, 2]), 2, 1).is_err(), "10-byte element");
+        assert!(f.dot(&q(1), &q(2), 1, 3).is_err(), "rows do not fit");
+        assert!(f.dot(&enc(&[P, 0, 0, 0]), &q(2), 1, 1).is_err(), "non-canonical");
+        assert!(f.vec_units(VecOp::Dot, &[32, 16], &[0, 1]).is_err(), "zero count");
+        // batch inverse: any zero fails, as does a non-element length.
+        assert!(f.batch_inv(&[q(1), enc(&[0, 0, 0, 0]), q(5)].concat(), 3).is_err());
+        assert!(f.batch_inv(&[0u8; 12], 2).is_err());
+        assert!(f.batch_inv(&q(7), 1).is_ok());
+        // horner needs n >= 1 whole coefficients.
+        assert!(f.horner(&[0u8; 15], &q(1), 1).is_err());
+        assert_eq!(f.horner(&enc(&[5]), &q(9), 1).unwrap(), enc(&[5, 0, 0, 0]), "constant polynomial");
+        // fold: power-of-two count >= 2, n - 1 twiddles, position inside, opened value matches.
+        let vals = [q(1), q(2)].concat();
+        assert!(f.fold(&vals, &enc(&[3]), &q(4), &q(1), 0).is_ok());
+        assert!(f.fold(&vals, &enc(&[3]), &q(4), &q(1), 2).is_err(), "pos outside");
+        assert!(f.fold(&vals, &enc(&[3]), &q(4), &q(2), 0).is_err(), "wrong opened value");
+        assert!(f.fold(&vals, &enc(&[3, 4, 5]), &q(4), &q(1), 0).is_err(), "12-byte twiddle");
+        assert!(f.fold(&[q(1), q(2), q(3)].concat(), &enc(&[3, 4]), &q(4), &q(1), 0).is_err(), "3 values");
+        assert!(f.fold(&q(1), &[], &q(4), &q(1), 0).is_err(), "single value");
+        assert!(f.vec_units(VecOp::Fold, &[48, 8, 16, 16], &[]).is_err());
+    }
+
+    #[test]
+    fn vector_units_follow_the_formula() {
+        let f = m31_tower();
+        let e = |base_muls: u64| VEC_PER_ELEMENT + VEC_PER_BASE_MUL * base_muls;
+        assert_eq!(f.vec_units(VecOp::Dot, &[16 * 10, 4 * 10], &[10, 1]).unwrap(), VEC_FIXED + 10 * e(4));
+        assert_eq!(f.vec_units(VecOp::Dot, &[16 * 6, 16 * 3], &[3, 2]).unwrap(), VEC_FIXED + 6 * e(25));
+        assert_eq!(f.vec_units(VecOp::Powers, &[16], &[8]).unwrap(), VEC_FIXED + 8 * e(25));
+        let inv = f.units(FieldOp::Inv, 16).unwrap();
+        assert_eq!(f.vec_units(VecOp::BatchInv, &[16 * 13], &[13]).unwrap(), VEC_FIXED + 13 * e(75) + inv);
+        assert_eq!(f.vec_units(VecOp::Fold, &[32, 4, 16, 16], &[]).unwrap(), VEC_FIXED + e(4 + 25) + e(25));
     }
 
     #[test]

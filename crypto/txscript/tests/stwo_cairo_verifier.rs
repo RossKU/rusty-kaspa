@@ -200,18 +200,26 @@ struct Slot {
 
 const FAIL_BASE: i64 = 1_000_000_000;
 
+#[derive(Clone)]
 struct G {
     s: Vec<u8>,
     st: Vec<Slot>,
     debug: bool,
     checks: Vec<String>,
     sections: Vec<(&'static str, usize)>,
+    /// Added to every payload offset emitted by `read` (one-transaction layout).
+    base: usize,
+    /// Profiling markers (label, script offset) inside the query kernel.
+    marks: Vec<(String, usize)>,
 }
 
 impl G {
     fn new(debug: bool, inputs: &[(&str, usize)]) -> Self {
         let st = inputs.iter().map(|(n, w)| Slot { name: Some(n.to_string()), width: *w }).collect();
-        Self { s: vec![], st, debug, checks: vec![], sections: vec![] }
+        Self { s: vec![], st, debug, checks: vec![], sections: vec![], base: 0, marks: vec![] }
+    }
+    fn mark(&mut self, label: &str) {
+        self.marks.push((label.to_string(), self.s.len()));
     }
     fn section(&mut self, name: &'static str) {
         self.sections.push((name, self.s.len()));
@@ -338,8 +346,8 @@ impl G {
         self.op(OpSubstr, 3, Some(to - from));
     }
     fn read(&mut self, at: usize, len: usize) {
-        self.num(at as i64);
-        self.num((at + len) as i64);
+        self.num((self.base + at) as i64);
+        self.num((self.base + at + len) as i64);
         self.op(OpTxPayloadSubstr, 2, Some(len));
     }
     fn read_dyn(&mut self, len: usize) {
@@ -445,6 +453,18 @@ pub struct Parts {
     pub accepted: Vec<u8>,
     sections: Vec<(&'static str, usize)>,
     at: HashMap<&'static str, (usize, usize)>,
+    /// One-transaction verifiers: (k, setup + the first k queries in one script/payload).
+    pub onetx: Vec<(usize, Built)>,
+    /// Payload layout of the one-transaction form: setup payload length, context length, record stride.
+    pub onetx_layout: (usize, usize, usize),
+    pub onetx_marks: Vec<Vec<(String, usize)>>,
+}
+
+#[derive(Clone, Default)]
+pub struct Opts {
+    pub debug: bool,
+    pub vector: bool,
+    pub onetx: Vec<usize>,
 }
 
 impl Parts {
@@ -457,6 +477,11 @@ impl Parts {
 }
 
 pub fn build(pf: &Proof, debug: bool) -> Parts {
+    build_opts(pf, &Opts { debug, ..Default::default() })
+}
+
+pub fn build_opts(pf: &Proof, opts: &Opts) -> Parts {
+    let debug = opts.debug;
     let n_queries = pf.c("n_queries") as usize;
     let log_n = pf.c("log_eval_size");
     let log_blowup = pf.c("log_blowup");
@@ -1100,6 +1125,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
     g.take("T");
     g.check("context digest");
     drop_all(&mut g);
+    let g_setup_body = g.clone();
     successor(&mut g, &successor_spk);
     g.section("context digest and successor");
     let setup = Built { redeem: g.s, payload: pl.b[..q_base].to_vec(), checks: g.checks };
@@ -1148,6 +1174,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
             g.data(&ept([u(&pf.dbg("query_x")[k]), u(&pf.dbg("query_y")[k])]));
             g.check("query point");
         }
+        g.mark("query point");
 
         for t in 0..4 {
             g.num(0);
@@ -1161,6 +1188,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
             }
             g.check(&format!("trace tree {t} root"));
         }
+        g.mark("trace leaves + Merkle (4 trees)");
 
         g.pick("P");
         g.substr(0, 4);
@@ -1218,6 +1246,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
             g.data(&eq_(fri_input_expected[k]));
             g.check("FRI input");
         }
+        g.mark("DEEP quotient");
 
         g.take("P");
         g.name("B");
@@ -1259,6 +1288,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
             }
             n_doubles = if l == 0 { step - 1 } else { step };
             emit_twiddles(g, step, l == 0);
+            g.mark("FRI point + twiddles");
 
             g.pick("q");
             if shift > 0 {
@@ -1269,11 +1299,12 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
             g.op(OpMod, 2, Some(0));
             g.num(16);
             g.op(OpMul, 2, Some(0));
-            g.num((qb + ql.fri_witness[l]) as i64);
+            g.num((g.base + qb + ql.fri_witness[l]) as i64);
             g.op(OpAdd, 2, Some(0));
             g.read_dyn(16);
             g.take("cur");
             g.check("FRI coset value");
+            g.mark("FRI coset check");
 
             let n = 1usize << step;
             let packed = step > 1 && log_n - shift >= 2;
@@ -1299,6 +1330,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
             merkle_path(g, qb + ql.fri_path[l], log_n - shift - step);
             g.read(c_fri + 32 * l, 32);
             g.check(&format!("FRI layer {l} root"));
+            g.mark("FRI leaf hash + Merkle");
 
             for j in 0..n {
                 g.read(qb + ql.fri_witness[l] + 16 * j, 16);
@@ -1330,6 +1362,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
             }
             g.name("cur");
             drop_twiddles(g);
+            g.mark("FRI fold");
             shift += step;
         }
         g.read(c_last, 16);
@@ -1337,13 +1370,11 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
         g.check("FRI last layer");
         g.drop_slot("B");
         g.drop_slot("q");
+        g.mark("FRI last layer");
     };
 
-    let query_parts: Vec<Built> = batches
-        .iter()
-        .map(|batch| {
-            let mut g = G::new(debug, &[]);
-            define_m31_tower(&mut g);
+    let prologue = |g: &mut G| {
+            define_m31_tower(g);
             g.data(&digest);
             g.name("T");
             g.read(0, ctx.len());
@@ -1387,6 +1418,12 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
                     g.name(&format!("{v}{gi}"));
                 }
             }
+    };
+    let query_parts: Vec<Built> = batches
+        .iter()
+        .map(|batch| {
+            let mut g = G::new(debug, &[]);
+            prologue(&mut g);
             let mut payload = ctx.clone();
             for k in batch.clone() {
                 let qb = payload.len();
@@ -1398,6 +1435,29 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
             Built { redeem: g.s, payload, checks: g.checks }
         })
         .collect();
+
+    let mut onetx = vec![];
+    let mut onetx_marks = vec![];
+    for &k in &opts.onetx {
+        let mut g = g_setup_body.clone();
+        g.base = q_base;
+        g.mark("setup");
+        prologue(&mut g);
+        g.mark("query prologue");
+        let mut payload = pl.b[..q_base].to_vec();
+        payload.extend_from_slice(&ctx);
+        for j in 0..k {
+            let qb = ctx.len() + j * stride;
+            payload.extend_from_slice(&pl.b[q_base + j * stride..q_base + (j + 1) * stride]);
+            emit_query(&mut g, j, qb);
+        }
+        g.base = 0;
+        drop_all(&mut g);
+        g.num(1);
+        g.mark("end");
+        onetx_marks.push(g.marks.clone());
+        onetx.push((k, Built { redeem: g.s, payload, checks: g.checks }));
+    }
 
     let qb0 = ctx.len();
     let fri_sibling = ql.fri_witness[1] + 16 * (((queries[0] >> steps[0]) & ((1 << steps[1]) - 1)) ^ 1);
@@ -1414,7 +1474,19 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
         ("FRI path", (1, qb0 + ql.fri_path[0])),
         ("composition leaf", (1, qb0 + ql.leaf[3])),
     ]);
-    Parts { digest, setup, queries: query_parts, batches, join, accepted, sections, at }
+    Parts {
+        digest,
+        setup,
+        queries: query_parts,
+        batches,
+        join,
+        accepted,
+        sections,
+        at,
+        onetx,
+        onetx_layout: (q_base, ctx.len(), stride),
+        onetx_marks,
+    }
 }
 
 fn conj_top(g: &mut G, n: &str) {
@@ -2017,4 +2089,363 @@ fn stwo_cairo_proof_verifies_across_parallel_transactions() {
     }
     println!("query script: {} bytes for {WIDTH} queries", b.queries[0].redeem.len());
     println!("join script: {} bytes, receipt script: {} bytes", b.join.len(), b.accepted.len());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Phase-2 measurement harness: one-transaction form, release timing, per-section profile.
+// ---------------------------------------------------------------------------------------------
+
+mod measure {
+    use super::*;
+    use kaspa_consensus_core::{constants::MAX_TX_IN_SEQUENCE_NUM, hashing::sighash::SigHashReusedValuesUnsync};
+    use kaspa_txscript::parse_script;
+    use std::{hint::black_box, time::Instant};
+
+    pub const WARM: usize = 3;
+    pub const REPS: usize = 21;
+
+    pub fn median(mut v: Vec<f64>) -> (f64, f64, f64) {
+        if v.is_empty() {
+            return (0.0, 0.0, 0.0);
+        }
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let q = |f: f64| v[((v.len() - 1) as f64 * f).round() as usize];
+        (q(0.5), q(0.1), q(0.9))
+    }
+
+    /// A standalone P2SH spend of `redeem` carrying `payload` (one output, no covenant).
+    pub fn standalone(redeem: &[u8], payload: &[u8]) -> (Transaction, UtxoEntry) {
+        let input = spend(TransactionOutpoint::new(TransactionId::from_bytes([9; 32]), 0), redeem);
+        let mut input = input;
+        input.sequence = MAX_TX_IN_SEQUENCE_NUM;
+        let utxo = UtxoEntry::new(VALUE, pay_to_script_hash_script(redeem), 0, false, None);
+        let out = TransactionOutput::new(VALUE - FEE, pay_to_script_hash_script(&[OpTrue]));
+        (new_tx(vec![input], vec![out], payload.to_vec()), utxo)
+    }
+
+    pub struct Run {
+        pub ok: Result<(), TxScriptError>,
+        pub units: u64,
+        pub ns: f64,
+    }
+
+    /// Nanoseconds of one Schnorr verification (same call as the engine), averaged over a batch.
+    pub fn schnorr_once() -> f64 {
+        use secp256k1::{Keypair, Message, Secp256k1, SecretKey};
+        thread_local! {
+            static KEY: (secp256k1::schnorr::Signature, Message, secp256k1::XOnlyPublicKey) = {
+                let secp = Secp256k1::new();
+                let kp = Keypair::from_secret_key(&secp, &SecretKey::from_slice(&[0x42; 32]).unwrap());
+                let msg = Message::from_digest([7u8; 32]);
+                (secp.sign_schnorr_no_aux_rand(&msg, &kp), msg, kp.x_only_public_key().0)
+            };
+        }
+        KEY.with(|(sig, msg, pk)| {
+            let n = 40;
+            let t = Instant::now();
+            for _ in 0..n {
+                black_box(black_box(sig).verify(black_box(msg), black_box(pk)).is_ok());
+            }
+            t.elapsed().as_nanos() as f64 / n as f64
+        })
+    }
+
+    /// Execute input 0 of `tx` once (untimed) for the result and units, then time REPS executions.
+    pub fn time_input(tx: &Transaction, entry: &UtxoEntry, reps: usize) -> (Run, (f64, f64, f64)) {
+        let populated = MutableTransaction::with_entries(tx.clone(), vec![entry.clone()]);
+        let verifiable = populated.as_verifiable();
+        let covenants = CovenantsContext::from_tx(&verifiable).unwrap();
+        let exec = || {
+            let cache = Cache::new(10);
+            let reused = SigHashReusedValuesUnsync::new();
+            let ctx = EngineCtx::new(&cache).with_reused(&reused).with_covenants_ctx(&covenants);
+            let mut vm = TxScriptEngine::from_transaction_input_with_script_units_limit(
+                &verifiable,
+                &tx.inputs[0],
+                0,
+                entry,
+                ctx,
+                Default::default(),
+                ScriptUnits(u64::MAX),
+            );
+            let t = Instant::now();
+            let ok = black_box(vm.execute());
+            let ns = t.elapsed().as_nanos() as f64;
+            Run { ok, units: vm.used_script_units().0, ns }
+        };
+        let first = exec();
+        for _ in 0..WARM {
+            exec();
+        }
+        let mut times = vec![];
+        let mut ratios = vec![];
+        for _ in 0..reps {
+            let s = schnorr_once();
+            let v = exec().ns;
+            times.push(v);
+            ratios.push(v / s);
+        }
+        LAST_RATIO.with(|r| *r.borrow_mut() = median(ratios.clone()));
+        (first, median(times))
+    }
+
+    thread_local! {
+        /// (median, p10, p90) of verifier time / Schnorr time of the last `time_input`.
+        pub static LAST_RATIO: std::cell::RefCell<(f64, f64, f64)> = const { std::cell::RefCell::new((0.0, 0.0, 0.0)) };
+    }
+
+    pub fn last_ratio() -> (f64, f64, f64) {
+        LAST_RATIO.with(|r| *r.borrow())
+    }
+
+    pub fn masses(tx: &Transaction, units: u64) -> (u64, u64, u64) {
+        let mut tx = tx.clone();
+        let budget = ComputeBudget::checked_covering_script_units(ScriptUnits(units)).unwrap();
+        tx.inputs[0].compute_commit = ComputeCommit::ComputeBudget(budget);
+        tx.finalize();
+        let calc = MassCalculator::new_with_consensus_params(&MAINNET_PARAMS);
+        let m = calc.calc_non_contextual_masses(&tx);
+        (transaction_estimated_serialized_size(&tx), m.compute_mass, m.transient_mass)
+    }
+
+    pub struct Seg {
+        pub bytes: usize,
+        pub units: u64,
+        pub ns: f64,
+        pub ops: usize,
+    }
+
+    /// Execute `redeem` opcode by opcode inside the spending context, attributing script bytes,
+    /// units and wall time to the segment that ends at the next marker. Also aggregates by opcode.
+    pub fn profile(
+        tx: &Transaction,
+        entry: &UtxoEntry,
+        redeem: &[u8],
+        marks: &[(String, usize)],
+    ) -> (Vec<(String, Seg)>, Vec<(String, usize, u64, f64)>, f64) {
+        let populated = MutableTransaction::with_entries(tx.clone(), vec![entry.clone()]);
+        let verifiable = populated.as_verifiable();
+        let covenants = CovenantsContext::from_tx(&verifiable).unwrap();
+        let cache = Cache::new(10);
+        let reused = SigHashReusedValuesUnsync::new();
+        let ctx = EngineCtx::new(&cache).with_reused(&reused).with_covenants_ctx(&covenants);
+        let mut vm = TxScriptEngine::from_transaction_input_with_script_units_limit(
+            &verifiable,
+            &tx.inputs[0],
+            0,
+            entry,
+            ctx,
+            Default::default(),
+            ScriptUnits(u64::MAX),
+        );
+        // Timer overhead (two Instant reads).
+        let overhead = {
+            let v: Vec<f64> = (0..2001)
+                .map(|_| {
+                    let t = Instant::now();
+                    black_box(());
+                    t.elapsed().as_nanos() as f64
+                })
+                .collect();
+            median(v).0
+        };
+        let mut segs: Vec<(String, Seg)> = marks.iter().map(|(l, _)| (l.clone(), Seg { bytes: 0, units: 0, ns: 0.0, ops: 0 })).collect();
+        let mut by_op: HashMap<String, (usize, u64, f64)> = HashMap::new();
+        let mut at = 0usize;
+        let mut m = 0usize;
+        for op in parse_script::<_, SigHashReusedValuesUnsync>(redeem) {
+            let op = op.unwrap();
+            let len = op.serialize().len();
+            while m < marks.len() && marks[m].1 <= at {
+                m += 1;
+            }
+            let name = if op.is_push_opcode() { "(push)".to_string() } else { format!("{op}").split(' ').next().unwrap().to_string() };
+            let before = vm.used_script_units().0;
+            let t = Instant::now();
+            vm.execute_opcode(op).unwrap();
+            let ns = (t.elapsed().as_nanos() as f64 - overhead).max(0.0);
+            let units = vm.used_script_units().0 - before;
+            let seg = &mut segs[m.min(marks.len() - 1)].1;
+            seg.bytes += len;
+            seg.units += units;
+            seg.ns += ns;
+            seg.ops += 1;
+            let e = by_op.entry(name).or_default();
+            e.0 += 1;
+            e.1 += units;
+            e.2 += ns;
+            at += len;
+        }
+        let mut by_op: Vec<(String, usize, u64, f64)> = by_op.into_iter().map(|(k, (c, u, t))| (k, c, u, t)).collect();
+        by_op.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap());
+        (segs, by_op, overhead)
+    }
+}
+
+fn env_list(var: &str, default: &str) -> Vec<usize> {
+    std::env::var(var).unwrap_or_else(|_| default.into()).split(',').map(|s| s.trim().parse().unwrap()).collect()
+}
+
+fn vector_mode() -> bool {
+    std::env::var("STWO_VECTOR").map(|v| v == "1").unwrap_or(false)
+}
+
+/// One-transaction verifier (setup + first k queries): valid proof accepted, tampering rejected,
+/// sizes and masses reported.
+#[test]
+fn onetx_measure() {
+    use measure::*;
+    let pf = load_proof();
+    let ks = env_list("ONETX_KS", "0,1,2,4,8,12,16");
+    let vector = vector_mode();
+    let b = build_opts(&pf, &Opts { debug: false, vector, onetx: ks.clone() });
+    let (q_base, ctx_len, stride) = b.onetx_layout;
+    println!("ONETX layout: setup payload {q_base} B, context {ctx_len} B, record {stride} B, vector={vector}");
+    let mut prev: Option<(usize, usize, u64)> = None;
+    for (k, built) in &b.onetx {
+        let (tx, entry) = standalone(&built.redeem, &built.payload);
+        let (run, _) = time_input(&tx, &entry, 0);
+        let (bytes, compute, transient) = masses(&tx, run.units);
+        let limits = MAINNET_PARAMS.block_mass_limits;
+        let verdict = match (compute <= limits.compute, transient <= limits.transient, tx.inputs[0].signature_script.len() <= 250_000) {
+            (true, true, true) => "FITS".to_string(),
+            (c, t, s) => format!("OVER{}{}{}", if c { "" } else { " compute" }, if t { "" } else { " transient" }, if s { "" } else { " sigscript" }),
+        };
+        let delta = prev.map(|(pk, pr, pu)| {
+            let dk = (k - pk) as f64;
+            format!(" | per query: script {:.0} B, units {:.0}", (built.redeem.len() - pr) as f64 / dk, (run.units - pu) as f64 / dk)
+        });
+        println!(
+            "ONETX k={k:>3} redeem={:>7} payload={:>7} tx_bytes={:>7} units={:>9} compute={:>7} transient={:>8} result={:?} {verdict}{}",
+            built.redeem.len(),
+            built.payload.len(),
+            bytes,
+            run.units,
+            compute,
+            transient,
+            run.ok,
+            delta.unwrap_or_default()
+        );
+        assert_eq!(run.ok, Ok(()), "one-tx k={k} must verify");
+        prev = Some((*k, built.redeem.len(), run.units));
+    }
+    // Negative controls on the largest k: a record byte, a context byte, a setup-payload byte.
+    let (k, built) = b.onetx.last().unwrap();
+    if *k > 0 {
+        for (what, at) in [
+            ("last record (FRI witness area)", q_base + ctx_len + (k - 1) * stride + stride - 40),
+            ("first record (trace leaf)", q_base + ctx_len + 3),
+            ("context", q_base + 40),
+            ("setup payload", 20),
+        ] {
+            let mut payload = built.payload.clone();
+            payload[at] ^= 1;
+            let (tx, entry) = standalone(&built.redeem, &payload);
+            let (run, _) = time_input(&tx, &entry, 0);
+            println!("ONETX tamper {what}: {:?}", run.ok);
+            assert!(run.ok.is_err(), "tampered {what} accepted");
+        }
+    }
+}
+
+/// Release timing of the full 70-query verification (setup + 14 query transactions) and of
+/// one-transaction forms, plus a per-section profile of the query kernel.
+#[test]
+#[ignore]
+fn timing_and_profile() {
+    use measure::*;
+    let pf = load_proof();
+    let vector = vector_mode();
+    let pk = env_list("PROFILE_K", "3")[0];
+    let ks = env_list("ONETX_KS", "0,4");
+    let mut want = ks.clone();
+    want.push(pk);
+    let b = build_opts(&pf, &Opts { debug: false, vector, onetx: want });
+    let mut l = Ledger::default();
+    let (start, _) = l.start(&b, 1);
+    let (mut tot_ns, mut tot_units, mut tot_ratio) = (0.0, 0u64, 0.0);
+    for k in 0..b.n_parts() {
+        let tx = part_tx(&start, k, &b.part(k).redeem, &b.part(k).payload, &[&b.join]);
+        let entry = l.utxos[&tx.inputs[0].previous_outpoint].clone();
+        let (run, (med, p10, p90)) = time_input(&tx, &entry, REPS);
+        assert_eq!(run.ok, Ok(()));
+        let (r, r10, r90) = last_ratio();
+        println!(
+            "TIME part {k:>2} units={:>9} ns median={:>12.0} p10={:>12.0} p90={:>12.0} ns/unit={:.4} schnorr_equiv={r:.1} [{r10:.1},{r90:.1}] fair_units={:.0} under_priced_x={:.2}",
+            run.units,
+            med,
+            p10,
+            p90,
+            med / run.units as f64,
+            r * 100_000.0,
+            r * 100_000.0 / run.units as f64
+        );
+        tot_ns += med;
+        tot_units += run.units;
+        tot_ratio += r;
+    }
+    println!(
+        "TIME full 70-query verification (vector={vector}): units={tot_units} ns={tot_ns:.0} ns/unit={:.4} schnorr_equiv={tot_ratio:.1} fair_units={:.0} under_priced_x={:.2}",
+        tot_ns / tot_units as f64,
+        tot_ratio * 100_000.0,
+        tot_ratio * 100_000.0 / tot_units as f64
+    );
+    for (k, built) in &b.onetx {
+        let (tx, entry) = standalone(&built.redeem, &built.payload);
+        let (run, (med, p10, p90)) = time_input(&tx, &entry, REPS);
+        assert_eq!(run.ok, Ok(()));
+        let (r, r10, r90) = last_ratio();
+        println!(
+            "TIME onetx k={k:>2} units={:>9} ns median={:>12.0} p10={:>12.0} p90={:>12.0} ns/unit={:.4} schnorr_equiv={r:.1} [{r10:.1},{r90:.1}] fair_units={:.0} under_priced_x={:.2}",
+            run.units,
+            med,
+            p10,
+            p90,
+            med / run.units as f64,
+            r * 100_000.0,
+            r * 100_000.0 / run.units as f64
+        );
+    }
+    // Profile: aggregate segments by label; per query = (sum over queries) / k.
+    let idx = b.onetx.iter().position(|(k, _)| *k == pk).unwrap();
+    let built = &b.onetx[idx].1;
+    let marks = &b.onetx_marks[idx];
+    let (tx, entry) = standalone(&built.redeem, &built.payload);
+    let mut agg: Vec<(String, usize, u64, f64, usize)> = vec![];
+    let mut op_rows = vec![];
+    for rep in 0..5 {
+        let (segs, by_op, overhead) = profile(&tx, &entry, &built.redeem, marks);
+        if rep == 0 {
+            println!("PROFILE timer overhead {overhead:.0} ns (subtracted per opcode)");
+            for (label, s) in &segs {
+                match agg.iter_mut().find(|a| a.0 == *label) {
+                    Some(a) => {
+                        a.1 += s.bytes;
+                        a.2 += s.units;
+                        a.3 += s.ns;
+                        a.4 += s.ops;
+                    }
+                    None => agg.push((label.clone(), s.bytes, s.units, s.ns, s.ops)),
+                }
+            }
+        }
+        op_rows = by_op;
+    }
+    println!("PROFILE k={pk} (setup and prologue once; query rows are per query = total / k)");
+    let fixed = ["setup", "query prologue", "end"];
+    for (label, bytes, units, ns, ops) in &agg {
+        let d = if fixed.contains(&label.as_str()) { 1.0 } else { pk as f64 };
+        println!(
+            "PROFILE {label:34} bytes={:>8.0} units={:>9.0} ns={:>10.0} ops={:>7.0} ns/unit={:.3}",
+            *bytes as f64 / d,
+            *units as f64 / d,
+            ns / d,
+            *ops as f64 / d,
+            ns / (*units).max(1) as f64
+        );
+    }
+    println!("PROFILE by opcode (whole script, last of 5 runs): name count units ns ns/unit");
+    for (name, c, u, t) in op_rows.iter().take(30) {
+        println!("OPROW {name:22} count={c:>7} units={u:>10} ns={t:>12.0} ns/op={:>8.1} ns/unit={:.3}", t / *c as f64, t / (*u).max(1) as f64);
+    }
 }

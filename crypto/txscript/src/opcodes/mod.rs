@@ -1,7 +1,7 @@
 #[macro_use]
 mod macros;
 use crate::MAX_SCRIPT_ELEMENT_SIZE;
-use crate::field::{Field, FieldOp};
+use crate::field::{Field, FieldOp, VecOp};
 use crate::zk_precompiles::{parse_tag, verify_zk};
 use crate::{
     LOCK_TIME_THRESHOLD, MAX_TX_IN_SEQUENCE_NUM, NO_COST_OPCODE, SEQUENCE_LOCK_TIME_DISABLED, SEQUENCE_LOCK_TIME_MASK, ScriptSource,
@@ -125,6 +125,139 @@ fn field_op<T: VerifiableTransaction, Reused: SigHashReusedValues>(vm: &mut TxSc
     let out = field.apply(op, &a, &b)?;
     vm.field = Some(field);
     vm.dstack.push(out.into())
+}
+
+
+/// Run `f` with the defined field taken out of the engine (vector field opcodes).
+fn with_field<T: VerifiableTransaction, Reused: SigHashReusedValues>(
+    vm: &mut TxScriptEngine<T, Reused>,
+    f: impl FnOnce(&mut TxScriptEngine<T, Reused>, &Field) -> OpCodeResult,
+) -> OpCodeResult {
+    let field = vm.field.take().ok_or_else(|| TxScriptError::InvalidState("no field defined".to_string()))?;
+    let r = f(vm, &field);
+    vm.field = Some(field);
+    r
+}
+
+/// Element counts of vector opcodes: positive and at most the element size limit.
+fn vec_count(n: i64) -> Result<usize, TxScriptError> {
+    match usize::try_from(n) {
+        Ok(n) if (1..=MAX_SCRIPT_ELEMENT_SIZE).contains(&n) => Ok(n),
+        _ => Err(TxScriptError::InvalidState(format!("vector element count {n} outside 1..={MAX_SCRIPT_ELEMENT_SIZE}"))),
+    }
+}
+
+pub const MERKLE_MULTI_FIXED_UNITS: u64 = 1000;
+
+/// Hash-count plan of a multi-leaf Merkle opening; returns (unique leaves, node hashes, siblings).
+pub(crate) fn merkle_multi_plan(starts: &[u64], m: u64, depth: u32) -> (usize, usize, usize) {
+    let mut idx: Vec<u64> = starts.iter().flat_map(|p| (0..m).map(move |j| p * m + j)).collect();
+    idx.sort_unstable();
+    idx.dedup();
+    let leaves = idx.len();
+    let (mut nodes, mut siblings) = (0usize, 0usize);
+    for _ in 0..depth {
+        let mut i = 0;
+        let mut parents = Vec::with_capacity(idx.len());
+        while i < idx.len() {
+            if idx[i] & 1 == 0 && i + 1 < idx.len() && idx[i + 1] == idx[i] + 1 {
+                i += 2;
+            } else {
+                siblings += 1;
+                i += 1;
+            }
+            parents.push(idx[i - 1] >> 1);
+        }
+        nodes += parents.len();
+        idx = parents;
+    }
+    (leaves, nodes, siblings)
+}
+
+/// Verify k openings of 2^log_m consecutive leaves each against one root.
+/// `leaves`: k * 2^log_m leaf preimages of equal length (opening i first); `positions`: k u32 LE,
+/// opening i covers leaves [(pos_i >> shift) << log_m, +2^log_m); `siblings`: 32-byte hashes of the
+/// nodes not derivable from the openings, level by level from the leaves up, ascending index.
+/// Leaf hash = H(leaf)[..32], node = H(left || right)[..32].
+fn merkle_multi<T: VerifiableTransaction, Reused: SigHashReusedValues>(vm: &mut TxScriptEngine<T, Reused>) -> OpCodeResult {
+    let [depth, shift, log_m, tag]: [i64; 4] = vm.dstack.pop_items()?;
+    let [leaves, positions, siblings, root] = vm.dstack.pop_raw()?;
+    let fail = |reason: String| Err(TxScriptError::InvalidState(reason));
+    let hash = match tag {
+        0 => HashOpcodePricing::Blake2b,
+        1 => HashOpcodePricing::Blake2s,
+        2 => HashOpcodePricing::Blake3,
+        3 => HashOpcodePricing::Sha256,
+        _ => return fail(format!("unknown Merkle hash tag {tag}")),
+    };
+    if !(1..=48).contains(&depth) || !(0..=depth).contains(&log_m) || !(0..=31).contains(&shift) {
+        return fail(format!("Merkle depth {depth}, coset 2^{log_m} or shift {shift} out of range"));
+    }
+    let (depth, shift, log_m) = (depth as u32, shift as u32, log_m as u32);
+    if root.len() != 32 || siblings.len() % 32 != 0 || positions.is_empty() || positions.len() % 4 != 0 {
+        return fail("Merkle root, siblings or positions have a malformed length".to_string());
+    }
+    let k = positions.len() / 4;
+    let m = 1u64 << log_m;
+    let per = k.checked_mul(m as usize).filter(|&km| km > 0 && leaves.len() % km == 0 && leaves.len() >= km);
+    let Some(km) = per else {
+        return fail(format!("{} leaf bytes do not split into {k} openings of {m} leaves", leaves.len()));
+    };
+    let leaf_len = leaves.len() / km;
+    let starts: Vec<u64> = positions.chunks(4).map(|c| (u32::from_le_bytes(c.try_into().unwrap()) >> shift) as u64).collect();
+    if starts.iter().any(|&p| p >= 1u64 << (depth - log_m)) {
+        return fail("Merkle opening position outside the tree".to_string());
+    }
+    let (n_leaves, n_nodes, n_siblings) = merkle_multi_plan(&starts, m, depth);
+    if n_siblings * 32 != siblings.len() {
+        return fail(format!("{} sibling bytes, the openings need {}", siblings.len(), n_siblings * 32));
+    }
+    let units = MERKLE_MULTI_FIXED_UNITS
+        .saturating_add(hash.chain_step_units(leaf_len).saturating_mul(n_leaves as u64))
+        .saturating_add(hash.chain_step_units(64).saturating_mul(n_nodes as u64));
+    vm.consume_script_units(ScriptUnits(units))?;
+
+    let mut level: Vec<(u64, Vec<u8>)> = Vec::with_capacity(n_leaves);
+    let mut order: Vec<usize> = (0..k).collect();
+    order.sort_by_key(|&i| starts[i]);
+    for (n, &i) in order.iter().enumerate() {
+        let data = &leaves[i * m as usize * leaf_len..(i + 1) * m as usize * leaf_len];
+        if n > 0 && starts[order[n - 1]] == starts[i] {
+            let j = order[n - 1];
+            if leaves[j * m as usize * leaf_len..(j + 1) * m as usize * leaf_len] != *data {
+                return fail("two openings of the same leaves differ".to_string());
+            }
+            continue;
+        }
+        for (j, leaf) in data.chunks(leaf_len).enumerate() {
+            level.push((starts[i] * m + j as u64, hash.hash([leaf, &[], &[]])[..32].to_vec()));
+        }
+    }
+    let mut sib = siblings.chunks(32);
+    for _ in 0..depth {
+        let mut next = Vec::with_capacity(level.len());
+        let mut i = 0;
+        while i < level.len() {
+            let (idx, ref h) = level[i];
+            let parent = if idx & 1 == 0 && i + 1 < level.len() && level[i + 1].0 == idx + 1 {
+                i += 2;
+                hash.hash([h, &level[i - 1].1, &[]])
+            } else {
+                i += 1;
+                let s = sib.next().expect("sibling count checked");
+                match idx & 1 {
+                    0 => hash.hash([h, s, &[]]),
+                    _ => hash.hash([s, h, &[]]),
+                }
+            };
+            next.push((idx >> 1, parent[..32].to_vec()));
+        }
+        level = next;
+    }
+    match level.as_slice() {
+        [(0, h)] if h.as_slice() == root.as_slice() => Ok(()),
+        _ => Err(TxScriptError::VerifyError),
+    }
 }
 
 pub(crate) struct OpCode<const CODE: u8> {
@@ -1608,14 +1741,63 @@ opcode_list! {
         Ok(())
     }
 
-    opcode OpUnknown225<0xe1, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
+    opcode OpFieldDot<0xe1, 1>(self, vm) {
+        let [n, m]: [i64; 2] = vm.dstack.pop_items()?;
+        let [a, b] = vm.dstack.pop_raw()?;
+        let (n, m) = (vec_count(n)?, vec_count(m)?);
+        with_field(vm, |vm, field| {
+            vm.consume_script_units(ScriptUnits(field.vec_units(VecOp::Dot, &[a.len(), b.len()], &[n, m])?))?;
+            let out = field.dot(&a, &b, n, m)?;
+            vm.dstack.push(out.into())
+        })
+    }
     opcode OpFieldInv<0xe2, 1>(self, vm) field_op(vm, FieldOp::Inv)
 
-    opcode OpUnknown227<0xe3, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
-    opcode OpUnknown228<0xe4, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
-    opcode OpUnknown229<0xe5, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
-    opcode OpUnknown230<0xe6, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
-    opcode OpUnknown231<0xe7, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
+    opcode OpFieldBatchInv<0xe3, 1>(self, vm) {
+        let [n]: [i64; 1] = vm.dstack.pop_items()?;
+        let [v] = vm.dstack.pop_raw()?;
+        let n = vec_count(n)?;
+        with_field(vm, |vm, field| {
+            vm.consume_script_units(ScriptUnits(field.vec_units(VecOp::BatchInv, &[v.len()], &[n])?))?;
+            let out = field.batch_inv(&v, n)?;
+            vm.dstack.push(out.into())
+        })
+    }
+    opcode OpFieldPowers<0xe4, 1>(self, vm) {
+        let [n]: [i64; 1] = vm.dstack.pop_items()?;
+        let [x] = vm.dstack.pop_raw()?;
+        let n = vec_count(n)?;
+        if n.saturating_mul(x.len()) > MAX_SCRIPT_ELEMENT_SIZE {
+            return Err(TxScriptError::InvalidState(format!("{n} powers exceed the element size limit")));
+        }
+        with_field(vm, |vm, field| {
+            vm.consume_script_units(ScriptUnits(field.vec_units(VecOp::Powers, &[x.len()], &[n])?))?;
+            let out = field.powers(&x, n)?;
+            vm.dstack.push(out.into())
+        })
+    }
+    opcode OpFieldHorner<0xe5, 1>(self, vm) {
+        let [n]: [i64; 1] = vm.dstack.pop_items()?;
+        let [c, x] = vm.dstack.pop_raw()?;
+        let n = vec_count(n)?;
+        with_field(vm, |vm, field| {
+            vm.consume_script_units(ScriptUnits(field.vec_units(VecOp::Horner, &[c.len(), x.len()], &[n])?))?;
+            let out = field.horner(&c, &x, n)?;
+            vm.dstack.push(out.into())
+        })
+    }
+    opcode OpFieldFold<0xe6, 1>(self, vm) {
+        let [pos]: [i64; 1] = vm.dstack.pop_items()?;
+        let [values, twiddles, alpha, expected] = vm.dstack.pop_raw()?;
+        let pos = usize::try_from(pos).map_err(|_| TxScriptError::InvalidState(format!("negative fold position {pos}")))?;
+        with_field(vm, |vm, field| {
+            let lens = [values.len(), twiddles.len(), alpha.len(), expected.len()];
+            vm.consume_script_units(ScriptUnits(field.vec_units(VecOp::Fold, &lens, &[])?))?;
+            let out = field.fold(&values, &twiddles, &alpha, &expected, pos)?;
+            vm.dstack.push(out.into())
+        })
+    }
+    opcode OpMerkleMulti<0xe7, 1>(self, vm) merkle_multi(vm)
     opcode OpUnknown232<0xe8, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpUnknown233<0xe9, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpUnknown234<0xea, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
@@ -1776,12 +1958,6 @@ mod test {
     fn test_opcode_invalid() {
         let tests: Vec<Box<dyn OpCodeImplementation<PopulatedTransaction, SigHashReusedValuesUnsync>>> = vec![
             opcodes::OpUnknown202::empty().expect("Should accept empty"),
-            opcodes::OpUnknown225::empty().expect("Should accept empty"),
-            opcodes::OpUnknown227::empty().expect("Should accept empty"),
-            opcodes::OpUnknown228::empty().expect("Should accept empty"),
-            opcodes::OpUnknown229::empty().expect("Should accept empty"),
-            opcodes::OpUnknown230::empty().expect("Should accept empty"),
-            opcodes::OpUnknown231::empty().expect("Should accept empty"),
             opcodes::OpUnknown232::empty().expect("Should accept empty"),
             opcodes::OpUnknown233::empty().expect("Should accept empty"),
             opcodes::OpUnknown234::empty().expect("Should accept empty"),

@@ -1,9 +1,9 @@
 //! SHRINCS signature verification.
 //!
-//! SHRINCS is a draft Bitcoin BIP (<https://github.com/SHRINCS/shrincs-bip>, `SHRINCS.md` and
-//! `impl/shrincs.py` at commit `f6ec72bce4835a4b881a759c464c34c1aeb6d7a8`, 2026-12-07). Its values follow
-//! the draft and may change. This module implements `shrincs_verify` of the reference implementation for
-//! an empty context string.
+//! SHRINCS is BIP 363, a Bitcoin BIP in draft status (<https://github.com/SHRINCS/shrincs-bip>, `SHRINCS.md`
+//! and `impl/shrincs.py` at commit `c0cccc61c02ab0973f7e33aa88db2a12091b5439`, 2026-12-15). Its values
+//! follow the draft and may change. This module implements `shrincs_verify` of the reference
+//! implementation for an empty context string.
 //!
 //! A SHRINCS public key is `pk_seed || sl_root || sf_root` (48 bytes). The first signature byte, the
 //! indicator, selects the component that verifies the rest:
@@ -15,9 +15,9 @@
 //!   flexible XMSS (FXMSS) tree, whose root is `sf_root`. The indicator is the height of the leaf.
 //!
 //! A stateful signature is `indicator || R || leaf_index || counter || chains || auth_path`: the 16-byte
-//! randomizer `R`, the leaf index in `ceil(min(depth, 64) / 8)` big-endian bytes, the 2-byte big-endian
+//! randomizer `R`, the leaf index in `ceil(min(depth, 32) / 8)` big-endian bytes, the 2-byte big-endian
 //! WOTS+C counter, 32 chain values of 16 bytes and `depth` authentication path nodes of 16 bytes, where
-//! `depth = 255 - indicator`. Its length is therefore 548 to 4,619 bytes and fixed by the indicator.
+//! `depth = 255 - indicator`. Its length is therefore 548 to 4,615 bytes and fixed by the indicator.
 //!
 //! The stateful component is a one-time signature scheme: the signer must keep state and never sign
 //! twice with the same leaf. Verification cannot detect reuse.
@@ -48,8 +48,9 @@ const WOTS_C_CHAIN_COUNT: usize = 128 / WOTS_C_CHAIN_BITS;
 const WOTS_C_CONSTANT_SUM: u32 = 240;
 /// The last index of a WOTS+C chain, `2^WOTS_C_CHAIN_BITS - 1`.
 const WOTS_C_CHAIN_END: u32 = (1 << WOTS_C_CHAIN_BITS) - 1;
-/// `FXMSS_INDEX_BITS`: leaf indices are at most 64 bits wide.
-const FXMSS_INDEX_BITS: usize = 64;
+/// `FXMSS_INDEX_BITS`: leaf indices are at most 32 bits wide. They are still hashed as 8-byte big-endian
+/// integers, in `H_msg_sf` and in the address.
+const FXMSS_INDEX_BITS: usize = 32;
 
 // Stateful ADRS types. Stateful addresses use the stateless layout, with the node height in place of the
 // layer and the node index in place of the tree address.
@@ -118,7 +119,7 @@ fn verify_stateful(leaf_height: u8, body: &[u8], msg: &[u8], pk_seed: &[u8], sl_
         return false;
     }
 
-    // The index must address a node at this depth; at 64 bits or more every encoded index does.
+    // The index must address a node at this depth; at 32 bits or more every encoded index does.
     let leaf_index = index_bytes.iter().fold(0u64, |acc, &byte| (acc << 8) | u64::from(byte));
     if depth < FXMSS_INDEX_BITS && leaf_index >> depth != 0 {
         return false;
@@ -171,7 +172,7 @@ fn verify_stateful(leaf_height: u8, body: &[u8], msg: &[u8], pk_seed: &[u8], sl_
     let mut node = [0u8; N];
     node.copy_from_slice(&t_sf.finalize_fixed()[..N]);
 
-    // FXMSS authentication path. Above the 64-bit index width every ancestor index is zero.
+    // FXMSS authentication path. Above the 32-bit index width every ancestor index is zero.
     adrs.set_type_and_clear(SF_FXMSS_TREE);
     for (level, sibling) in auth_path.chunks_exact(N).enumerate() {
         let ancestor = leaf_index.checked_shr(level as u32).unwrap_or(0);
@@ -187,11 +188,11 @@ fn verify_stateful(leaf_height: u8, body: &[u8], msg: &[u8], pk_seed: &[u8], sl_
 mod tests {
     use super::*;
 
-    /// `test_vectors/signatures_valid.csv` of the SHRINCS repository at commit
-    /// `f6ec72bce4835a4b881a759c464c34c1aeb6d7a8`, regenerated with its `gen_test_vectors.py`. The file is
-    /// byte-identical to the one the repository fingerprints in `signatures_valid.csv.fp`.
+    /// `vectors/signatures_valid.csv` of the SHRINCS repository at commit
+    /// `c0cccc61c02ab0973f7e33aa88db2a12091b5439`, regenerated with its `tools/gen_test_vectors.py`. The file
+    /// is byte-identical to the one the repository fingerprints in `vectors/signatures_valid.csv.fp`.
     const SIGNATURES_VALID: &str = include_str!("test-data/shrincs_signatures_valid.csv");
-    const SIGNATURES_VALID_FINGERPRINT: &str = "d63891b6bbc7076b8e7b2b7e8c8e6a8ed346d45f1b2f77c2d37f49a9e21c364a";
+    const SIGNATURES_VALID_FINGERPRINT: &str = "7db1e21015b7bba6b8b70dc9e547038472ef9c86644086ffaf93d5c8154cd279";
 
     pub(crate) struct Vector {
         pub(crate) pk: Vec<u8>,
@@ -315,13 +316,15 @@ mod tests {
     fn test_signature_lengths_match_the_draft() {
         assert_eq!(STATELESS_SIGNATURE_LEN, 5_777);
         assert_eq!(STATEFUL_SIGNATURE_LEN_MIN, 548);
-        assert_eq!(STATEFUL_SIGNATURE_LEN_MAX, 4_619);
-        // The leaf index takes one byte up to depth 8 and eight bytes from depth 57.
+        assert_eq!(STATEFUL_SIGNATURE_LEN_MAX, 4_615);
+        // The leaf index takes one byte up to depth 8 and four bytes from depth 25.
         assert_eq!(leaf_index_len(254), 1);
         assert_eq!(leaf_index_len(247), 1);
         assert_eq!(leaf_index_len(246), 2);
-        assert_eq!(leaf_index_len(255 - 57), 8);
-        assert_eq!(leaf_index_len(0), 8);
+        assert_eq!(leaf_index_len(255 - 24), 3);
+        assert_eq!(leaf_index_len(255 - 25), 4);
+        assert_eq!(leaf_index_len(255 - 33), 4);
+        assert_eq!(leaf_index_len(0), 4);
         for indicator in 0..STATELESS_INDICATOR {
             let len = signature_len(indicator);
             assert!((STATEFUL_SIGNATURE_LEN_MIN..=STATEFUL_SIGNATURE_LEN_MAX).contains(&len), "{indicator}");
@@ -371,7 +374,7 @@ mod tests {
             }
         }
         assert!(accepted.is_empty(), "{} verdicts differ from the reference: {accepted:?}", accepted.len());
-        assert_eq!(counts, [("control", 7), ("range-only", 14), ("sum-only", 7)].into_iter().collect());
+        assert_eq!(counts, [("control", 7), ("range-only", 13), ("sum-only", 7)].into_iter().collect());
     }
 
     #[test]
@@ -381,7 +384,7 @@ mod tests {
             let depth = (STATELESS_INDICATOR - vector.sig[0]) as usize;
             let index_bytes = 1 + N..1 + N + index_len;
             let index = vector.sig[index_bytes.clone()].iter().fold(0u64, |acc, &b| (acc << 8) | u64::from(b));
-            // The neighbouring leaf, and for depths below 64 the first index past the last leaf.
+            // The neighbouring leaf, and for depths below 32 the first index past the last leaf.
             let mut candidates = vec![index ^ 1];
             if depth < FXMSS_INDEX_BITS {
                 candidates.push(1 << depth);
@@ -392,6 +395,21 @@ mod tests {
                 assert!(!shrincs_verify(&vector.msg, &sig, &vector.pk), "leaf index {wrong} at depth {depth} accepted");
             }
         }
+    }
+
+    /// Under the 64-bit index width of earlier drafts, leaves at depth 57 or more carried an 8-byte index.
+    /// That encoding of the deep reference vectors, 4 leading zero bytes longer, has the wrong length now.
+    #[test]
+    fn test_eight_byte_leaf_index_is_rejected() {
+        let mut deep = 0;
+        for vector in vectors().iter().filter(|v| v.state_ctr.is_some() && (STATELESS_INDICATOR - v.sig[0]) as usize > 32) {
+            assert_eq!(leaf_index_len(vector.sig[0]), 4);
+            let mut sig = vector.sig.clone();
+            sig.splice(1 + N..1 + N, [0u8; 4]);
+            assert!(!shrincs_verify(&vector.msg, &sig, &vector.pk), "8-byte index at state_ctr {:?} accepted", vector.state_ctr);
+            deep += 1;
+        }
+        assert_eq!(deep, 2);
     }
 
     #[test]

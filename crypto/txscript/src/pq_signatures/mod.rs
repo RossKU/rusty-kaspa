@@ -2,7 +2,7 @@
 //!
 //! The scheme is selected by a tag byte (see [`tags::PqSigTag`]). The supported schemes are SLH-DSA
 //! parameter sets (FIPS 205 and the SP 800-230 initial public draft), verified by the in-house
-//! implementation in [`slh_dsa`], and the SHRINCS draft, verified by [`shrincs`].
+//! implementation in [`slh_dsa`], and SHRINCS (BIP 363, draft), verified by [`shrincs`].
 
 pub mod error;
 pub mod shrincs;

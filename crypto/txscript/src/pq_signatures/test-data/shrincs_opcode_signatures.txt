@@ -1,12 +1,14 @@
 # SHRINCS signatures over Kaspa signature hashes, produced by shrincs_sign of the SHRINCS reference
 # implementation, impl/shrincs.py of https://github.com/SHRINCS/shrincs-bip at commit
-# f6ec72bce4835a4b881a759c464c34c1aeb6d7a8 (2026-12-07), with an empty context and opt_rand = None, and
+# c0cccc61c02ab0973f7e33aa88db2a12091b5439 (2026-12-15), with an empty context and opt_rand = None, and
 # checked with its shrincs_verify. Key A is the UXMSS depth 6 key and key B the BXMSS depth 5 key of the
-# repository's test_vectors/signatures_valid.csv.
+# repository's vectors/signatures_valid.csv.
 # single_sighash: SIG_HASH_ALL hash of the transaction in test_checksigpq_shrincs_both_paths, signed by
 # key A statefully (state_ctr = 1, a leaf at depth 2) and statelessly.
 # multisig_sighash: SIG_HASH_ALL hash of the transaction in test_checkmultisigpq_shrincs, signed by key A
 # statelessly and by key B statefully (state_ctr = 3).
+# They were first produced at commit f6ec72bce4835a4b881a759c464c34c1aeb6d7a8 (2026-12-07); signing again at
+# c0cccc61 gives the same bytes.
 pk_a=759a6b5e090187b5ec68cd47e03b7339b001fdf281e15e0cdf8f43c54ebc8a9608aaad9493ab2c607c3c3addfa746b6b
 pk_b=fd88bc133af444b91aa77bcd01bd27dda8750154f486a3e00a563d51d96729add5dab9e1d2e67006791e40f0a8e5f1a9
 single_sighash=2ce9d3198b4600a1812b404a0a2ec42fc5797666788853c5d79c59df82b59559

@@ -3,7 +3,7 @@
 //! Implements `slh_verify` (FIPS 205 Algorithm 24) in its pure form with an empty context string,
 //! for the twelve FIPS 205 parameter sets (Table 2), the six limited-signature parameter sets of
 //! the SP 800-230 initial public draft (Table 1), and the parameter set of the stateless component
-//! of the SHRINCS draft. Only verification is implemented.
+//! of SHRINCS (BIP 363, draft). Only verification is implemented.
 //!
 //! All working state lives in fixed-size stack buffers sized for the largest supported parameter
 //! set, so verification does not allocate. Public key and signature lengths are checked before any
@@ -156,7 +156,7 @@ pub const SLH_DSA_SHA2_256_24: SlhDsaParams = SlhDsaParams::new("SLH-DSA-SHA2-25
 pub const SLH_DSA_SHAKE_256_24: SlhDsaParams =
     SlhDsaParams::new("SLH-DSA-SHAKE-256-24", HashFamily::Shake, 32, 21, 1, 21, 25, 12, 2, 41);
 
-/// The stateless component of SHRINCS, a draft Bitcoin BIP (see [`super::shrincs`]): FIPS 205 SLH-DSA
+/// The stateless component of SHRINCS, BIP 363 in draft status (see [`super::shrincs`]): FIPS 205 SLH-DSA
 /// instantiated with SHA-256 as at security category 1, with `n = 16`, `h = 45`, `d = 5`, `h' = 9`,
 /// `a = 13`, `k = 10`, `lg_w = 4`, `m = 24` and a budget of `2^40` signatures. Draft values, subject to
 /// change.

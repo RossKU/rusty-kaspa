@@ -23,7 +23,7 @@ const SHRINCS_STATEFUL_SCHNORR_EQUIVALENTS: u64 = 8;
 /// 2026-04-13), in the order of its Table 1. Their parameters follow the draft and may change when
 /// SP 800-230 is final; the final sets are added under new tags rather than by redefining these.
 ///
-/// Tag `0x20` is SHRINCS, a draft Bitcoin BIP; see [`PqSigTag::Shrincs`].
+/// Tag `0x20` is SHRINCS, BIP 363 (draft); see [`PqSigTag::Shrincs`].
 ///
 /// Further schemes (for example other SP 800-230 sets, or other standardized post-quantum signature
 /// schemes) are added the same way: a new tag, its verifier, and a measured cost. Any other tag is
@@ -51,15 +51,15 @@ pub enum PqSigTag {
     SlhDsaSha2_256_24 = 0x14,
     SlhDsaShake256_24 = 0x15,
 
-    /// SHRINCS, a draft Bitcoin BIP (https://github.com/SHRINCS/shrincs-bip, `SHRINCS.md` and
-    /// `impl/shrincs.py` at commit `f6ec72bce4835a4b881a759c464c34c1aeb6d7a8`, 2026-12-07), verified as the
-    /// reference `shrincs_verify` does with an empty context string (see [`shrincs`](super::shrincs)). The
+    /// SHRINCS, BIP 363, a Bitcoin BIP in draft status (https://github.com/SHRINCS/shrincs-bip, `SHRINCS.md`
+    /// and `impl/shrincs.py` at commit `c0cccc61c02ab0973f7e33aa88db2a12091b5439`, 2026-12-15), verified as
+    /// the reference `shrincs_verify` does with an empty context string (see [`shrincs`](super::shrincs)). The
     /// values follow the draft and may change; a changed scheme is added under a new tag.
     ///
     /// The public key is the 48-byte SHRINCS public key `pk_seed || sl_root || sf_root` and the signature
     /// is a complete SHRINCS signature, starting with the indicator byte that selects its component:
     /// `0xff` for the stateless component (SLH-DSA with the SHRINCS parameters, 5,777 bytes) and any
-    /// other value for the stateful component (a WOTS+C signature in a flexible XMSS tree, 548 to 4,619
+    /// other value for the stateful component (a WOTS+C signature in a flexible XMSS tree, 548 to 4,615
     /// bytes depending on the leaf depth). Both sign the same transaction signature hash as the other tags.
     ///
     /// The stateful component is a one-time signature scheme: the signer must keep state, and a wallet must
@@ -185,7 +185,9 @@ impl PqSigTag {
     ///   about 1578 for random signatures and onto the baseline, gives `T = 532.5 us` and 24. The draft's
     ///   maximum of 2792 compressions is 1.77 times that mean.
     /// - stateful: 139.4 us at leaf depth 255, which takes the draft's maximum of 509 compressions (254 plus
-    ///   one per tree level, with no other signer-controlled variance), gives `T = 170.8 us` and 8.
+    ///   one per tree level, with no other signer-controlled variance), gives `T = 170.8 us` and 8. BIP 363
+    ///   (commit `c0cccc61`) keeps that maximum: it narrowed the leaf index field to 4 bytes, but the index
+    ///   is still hashed as 8 bytes, and the depth limit of 255 and the WOTS+C chains are unchanged.
     pub fn cost(&self) -> ScriptUnits {
         Gram(1000 * self.schnorr_equivalents()).into()
     }

@@ -2,7 +2,7 @@
 //!
 //! The scheme is selected by a tag byte (see [`tags::PqSigTag`]): SLH-DSA-SHA2-128-24 of the SP 800-230
 //! initial public draft, verified by the in-house implementation in [`slh_dsa`], and the stateless
-//! component of the SHRINCS draft, verified by [`shrincs`].
+//! component of SHRINCS (BIP 363, draft), verified by [`shrincs`].
 
 pub mod shrincs;
 pub mod slh_dsa;

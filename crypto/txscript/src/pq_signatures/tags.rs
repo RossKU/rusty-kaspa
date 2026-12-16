@@ -15,8 +15,8 @@ pub enum PqSigTag {
     /// final set is added under a new tag rather than by redefining this one.
     SlhDsaSha2_128_24 = 0x10,
 
-    /// The stateless component of SHRINCS, a draft Bitcoin BIP (https://github.com/SHRINCS/shrincs-bip,
-    /// `SHRINCS.md` and `impl/shrincs.py` at commit `f6ec72bce4835a4b881a759c464c34c1aeb6d7a8`, 2026-12-07),
+    /// The stateless component of SHRINCS, BIP 363 in draft status (https://github.com/SHRINCS/shrincs-bip,
+    /// `SHRINCS.md` and `impl/shrincs.py` at commit `c0cccc61c02ab0973f7e33aa88db2a12091b5439`, 2026-12-15),
     /// verified as the reference `shrincs_verify` does with an empty context string (see
     /// [`shrincs`](super::shrincs)). The values follow the draft and may change; a changed scheme is added
     /// under a new tag.

@@ -1,8 +1,8 @@
 # Stateless SHRINCS signatures over Kaspa signature hashes, produced by shrincs_sign of the SHRINCS reference
 # implementation, impl/shrincs.py of https://github.com/SHRINCS/shrincs-bip at commit
-# f6ec72bce4835a4b881a759c464c34c1aeb6d7a8 (2026-12-07), with an empty context, state_ctr = None and
+# c0cccc61c02ab0973f7e33aa88db2a12091b5439 (2026-12-15), with an empty context, state_ctr = None and
 # opt_rand = None, and checked with its shrincs_verify. Keys A, B and C are the UXMSS depth 6, BXMSS depth 5
-# and UXMSS depth 255 keys of the repository's test_vectors/signatures_valid.csv.
+# and UXMSS depth 255 keys of the repository's vectors/signatures_valid.csv.
 # plain, plain_verify: SIG_HASH_ALL hashes of the transactions in test_checksigpq_plain_script, signed by key A.
 # p2sh: SIG_HASH_ALL hash of the transaction in test_checksigpq_p2sh, signed by key A.
 # multisig_a, multisig_b, multisig_c: SIG_HASH_ALL hash of the transaction in test_checksigpq_multisig_2_of_3,
@@ -10,6 +10,8 @@
 # mixed_multisig_a, mixed_multisig_b: SIG_HASH_ALL hash of the transaction in
 # test_checksigpq_multisig_2_of_3_mixed_tags, signed by keys A and B.
 # stateful_sig: the stateful signature of key A at state_ctr = 0 from signatures_valid.csv, over "hello".
+# They were first produced at commit f6ec72bce4835a4b881a759c464c34c1aeb6d7a8 (2026-12-07); signing again at
+# c0cccc61 gives the same bytes.
 pk_a=759a6b5e090187b5ec68cd47e03b7339b001fdf281e15e0cdf8f43c54ebc8a9608aaad9493ab2c607c3c3addfa746b6b
 pk_b=fd88bc133af444b91aa77bcd01bd27dda8750154f486a3e00a563d51d96729add5dab9e1d2e67006791e40f0a8e5f1a9
 pk_c=18c9d2e2458f0582e6c6b00c8730d32e4f1e1570c8dba6513f40863fb1182bd03f9abe47a311611b9c19528571e21f23

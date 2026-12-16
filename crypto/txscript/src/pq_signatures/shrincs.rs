@@ -1,8 +1,8 @@
 //! SHRINCS stateless signature verification.
 //!
-//! SHRINCS is a draft Bitcoin BIP (<https://github.com/SHRINCS/shrincs-bip>, `SHRINCS.md` and
-//! `impl/shrincs.py` at commit `f6ec72bce4835a4b881a759c464c34c1aeb6d7a8`, 2026-12-07). Its values follow
-//! the draft and may change. This module implements the stateless path of `shrincs_verify` of the
+//! SHRINCS is BIP 363, a Bitcoin BIP in draft status (<https://github.com/SHRINCS/shrincs-bip>, `SHRINCS.md`
+//! and `impl/shrincs.py` at commit `c0cccc61c02ab0973f7e33aa88db2a12091b5439`, 2026-12-15). Its values
+//! follow the draft and may change. This module implements the stateless path of `shrincs_verify` of the
 //! reference implementation for an empty context string.
 //!
 //! A SHRINCS public key is `pk_seed || sl_root || sf_root` (48 bytes). The first signature byte, the
@@ -46,12 +46,12 @@ mod tests {
     use sha2::Sha256;
     use sha2::digest::{FixedOutput, Update};
 
-    /// `test_vectors/signatures_valid.csv` of the SHRINCS repository at commit
-    /// `f6ec72bce4835a4b881a759c464c34c1aeb6d7a8`, regenerated with its `gen_test_vectors.py`. The file is
-    /// byte-identical to the one the repository fingerprints in `signatures_valid.csv.fp`. It holds one
+    /// `vectors/signatures_valid.csv` of the SHRINCS repository at commit
+    /// `c0cccc61c02ab0973f7e33aa88db2a12091b5439`, regenerated with its `tools/gen_test_vectors.py`. The file
+    /// is byte-identical to the one the repository fingerprints in `vectors/signatures_valid.csv.fp`. It holds one
     /// stateless and five stateful signatures.
     const SIGNATURES_VALID: &str = include_str!("test-data/shrincs_signatures_valid.csv");
-    const SIGNATURES_VALID_FINGERPRINT: &str = "d63891b6bbc7076b8e7b2b7e8c8e6a8ed346d45f1b2f77c2d37f49a9e21c364a";
+    const SIGNATURES_VALID_FINGERPRINT: &str = "7db1e21015b7bba6b8b70dc9e547038472ef9c86644086ffaf93d5c8154cd279";
 
     struct Vector {
         pk: Vec<u8>,

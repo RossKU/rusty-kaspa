@@ -293,3 +293,164 @@ fn price_vs_time() {
     let s2 = schnorr_ns();
     println!("SCHNORR (after) verify ns median={:.1} p10={:.1} p90={:.1}", s2.median, s2.p10, s2.p90);
 }
+
+fn blake2s(parts: &[&[u8]]) -> Vec<u8> {
+    use blake2::Digest;
+    let mut st = blake2::Blake2s256::new();
+    parts.iter().for_each(|p| st.update(p));
+    st.finalize().to_vec()
+}
+
+/// Root implied by a multi-opening (same walk as OpMerkleMulti) plus the sibling blob, with random siblings.
+fn multi_root(leaves: &[Vec<u8>], starts: &[u64], log_m: u32, depth: u32, seed: u8) -> (Vec<u8>, Vec<u8>) {
+    let m = 1u64 << log_m;
+    let mut level: Vec<(u64, Vec<u8>)> = vec![];
+    let mut order: Vec<usize> = (0..starts.len()).collect();
+    order.sort_by_key(|&i| starts[i]);
+    order.dedup_by_key(|i| starts[*i]);
+    for &i in &order {
+        for j in 0..m as usize {
+            level.push((starts[i] * m + j as u64, blake2s(&[&leaves[i * m as usize + j]])));
+        }
+    }
+    let mut sib = vec![];
+    let mut ctr = 0u32;
+    for _ in 0..depth {
+        let mut next = vec![];
+        let mut i = 0;
+        while i < level.len() {
+            let (idx, h) = level[i].clone();
+            let p = if idx & 1 == 0 && i + 1 < level.len() && level[i + 1].0 == idx + 1 {
+                i += 2;
+                blake2s(&[&h, &level[i - 1].1])
+            } else {
+                i += 1;
+                ctr += 1;
+                let s = blake2s(&[&[seed], &ctr.to_le_bytes()]);
+                sib.extend_from_slice(&s);
+                if idx & 1 == 0 { blake2s(&[&h, &s]) } else { blake2s(&[&s, &h]) }
+            };
+            next.push((idx >> 1, p));
+        }
+        level = next;
+    }
+    (level[0].1.clone(), sib)
+}
+
+pub fn vector_cases() -> Vec<Case> {
+    let mut cases = vec![];
+    let qblob = |n: usize, seed: u32| (0..n as u32).flat_map(|i| qm31(seed + i)).collect::<Vec<u8>>();
+    let mblob = |n: usize, seed: u32| (0..n as u32).flat_map(|i| e4((seed + i) * 7919 % P)).collect::<Vec<u8>>();
+    // OpFieldDot: a b n m (two operands copied by Op2Dup each iteration).
+    let mut dot = |name: String, a: Vec<u8>, b: Vec<u8>, n: usize, m: usize, iters: usize| {
+        let mut prelude = vec![];
+        define_m31(&mut prelude);
+        data(&mut prelude, &a);
+        data(&mut prelude, &b);
+        let mut args = vec![];
+        num(&mut args, n as i64);
+        num(&mut args, m as i64);
+        let body = [vec![Op2Dup], args.clone(), vec![OpFieldDot, OpDrop]].concat();
+        let base = [vec![Op2Dup], args, vec![Op2Drop, Op2Drop]].concat();
+        cases.push(Case { name, prelude, depth: 2, body, base, n: iters });
+    };
+    for n in [4usize, 64, 319, 1024] {
+        dot(format!("Dot QM31xM31 n={n}"), qblob(n, 1), mblob(n, 3), n, 1, if n > 300 { 200 } else { 1000 });
+    }
+    for n in [4usize, 64, 256] {
+        dot(format!("Dot QM31xQM31 n={n}"), qblob(n, 1), qblob(n, 9), n, 1, if n > 100 { 200 } else { 1000 });
+    }
+    dot("MatVec QM31xM31 13x3".into(), qblob(39, 1), mblob(3, 5), 3, 13, 1000);
+    dot("MatVec QM31xQM31 3x13".into(), qblob(39, 1), qblob(13, 5), 13, 3, 1000);
+    // Single-operand vector ops: v n -> result.
+    let mut unary = |name: String, op: u8, v: Vec<u8>, n: usize, iters: usize| {
+        let mut prelude = vec![];
+        define_m31(&mut prelude);
+        data(&mut prelude, &v);
+        let mut args = vec![];
+        num(&mut args, n as i64);
+        let body = [vec![OpDup], args.clone(), vec![op, OpDrop]].concat();
+        let base = [vec![OpDup], args, vec![Op2Drop]].concat();
+        cases.push(Case { name, prelude, depth: 1, body, base, n: iters });
+    };
+    for n in [1usize, 13, 64, 256] {
+        unary(format!("BatchInv QM31 n={n}"), OpFieldBatchInv, qblob(n, 21), n, if n > 100 { 200 } else { 500 });
+    }
+    for n in [16usize, 407] {
+        unary(format!("Powers QM31 n={n}"), OpFieldPowers, qm31(5), n, if n > 100 { 200 } else { 1000 });
+    }
+    for n in [8usize, 128] {
+        let mut prelude = vec![];
+        define_m31(&mut prelude);
+        data(&mut prelude, &qblob(n, 2));
+        data(&mut prelude, &qm31(77));
+        let mut args = vec![];
+        num(&mut args, n as i64);
+        let body = [vec![Op2Dup], args.clone(), vec![OpFieldHorner, OpDrop]].concat();
+        let base = [vec![Op2Dup], args, vec![Op2Drop, OpDrop]].concat();
+        cases.push(Case { name: format!("Horner QM31 n={n}"), prelude, depth: 2, body, base, n: 500 });
+    }
+    // Fold: values twiddles alpha expected pos (2^s QM31 values, M31 twiddles).
+    for s in [1u32, 2, 4] {
+        let n = 1usize << s;
+        let mut prelude = vec![];
+        define_m31(&mut prelude);
+        let values = qblob(n, 40);
+        data(&mut prelude, &values);
+        data(&mut prelude, &mblob(n - 1, 11));
+        data(&mut prelude, &qm31(99));
+        data(&mut prelude, &values[16..32]);
+        let mut pos = vec![];
+        num(&mut pos, 1);
+        // Copy the four operands: 4 x (3 OpPick).
+        let copies = vec![0x53, OpPick, 0x53, OpPick, 0x53, OpPick, 0x53, OpPick];
+        let body = [copies.clone(), pos.clone(), vec![OpFieldFold, OpDrop]].concat();
+        let base = [copies, pos, vec![OpDrop, Op2Drop, Op2Drop]].concat();
+        cases.push(Case { name: format!("Fold QM31 s={s}"), prelude, depth: 4, body, base, n: 1000 });
+    }
+    // OpMerkleMulti (BLAKE2s): leaves positions siblings root depth shift log_m tag.
+    let mut merkle = |name: String, depth: u32, log_m: u32, leaf_len: usize, positions: Vec<u32>, iters: usize| {
+        let m = 1usize << log_m;
+        let starts: Vec<u64> = positions.iter().map(|&p| p as u64).collect();
+        let leaves: Vec<Vec<u8>> = (0..positions.len() * m).map(|i| vec![(i % 251) as u8; leaf_len]).collect();
+        let (root, sib) = multi_root(&leaves, &starts, log_m, depth, 1);
+        let mut prelude = vec![];
+        data(&mut prelude, &leaves.concat());
+        data(&mut prelude, &positions.iter().flat_map(|p| p.to_le_bytes()).collect::<Vec<_>>());
+        data(&mut prelude, &sib);
+        data(&mut prelude, &root);
+        let mut args = vec![];
+        num(&mut args, depth as i64);
+        num(&mut args, 0);
+        num(&mut args, log_m as i64);
+        num(&mut args, 1);
+        let copies = vec![0x53, OpPick, 0x53, OpPick, 0x53, OpPick, 0x53, OpPick];
+        let body = [copies.clone(), args.clone(), vec![OpMerkleMulti]].concat();
+        let base = [copies, args, vec![Op2Drop, Op2Drop, Op2Drop, Op2Drop]].concat();
+        cases.push(Case { name, prelude, depth: 4, body, base, n: iters });
+    };
+    merkle("MerkleMulti d22 k1 m1 L1276".into(), 22, 0, 1276, vec![1_234_567], 300);
+    merkle("MerkleMulti d22 k1 m1 L16".into(), 22, 0, 16, vec![1_234_567], 300);
+    let mut s = 12345u32;
+    let mut rnd = |bits: u32| {
+        s = s.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        (s >> 3) & ((1 << bits) - 1)
+    };
+    let p16: Vec<u32> = (0..16).map(|_| rnd(21)).collect();
+    merkle("MerkleMulti d22 k16 m1 L1276".into(), 22, 0, 1276, p16.clone(), 40);
+    merkle("MerkleMulti d21 k16 m2 L16".into(), 21, 1, 16, p16.iter().map(|p| p >> 1).collect(), 100);
+    cases
+}
+
+#[test]
+#[ignore]
+fn vector_price_vs_time() {
+    let rate = schnorr_ns().median / EngineFlags::default().sigop_script_units.0 as f64;
+    println!("SCHNORR rate {rate:.4} ns/unit");
+    for c in vector_cases() {
+        let r = measure(&c);
+        print_row(&r, rate);
+    }
+    let rate2 = schnorr_ns().median / EngineFlags::default().sigop_script_units.0 as f64;
+    println!("SCHNORR rate (after) {rate2:.4} ns/unit");
+}

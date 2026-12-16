@@ -37,7 +37,7 @@ pub enum FieldOp {
 pub struct Field(Inner);
 
 enum Inner {
-    Small(Tower<u64>),
+    Small(Tower<SmallP>),
     Big(Tower<BigUint>),
 }
 
@@ -52,7 +52,7 @@ impl Field {
             return fail("field modulus must be at least 2");
         }
         Ok(Self(match u64::try_from(&p) {
-            Ok(p) => Inner::Small(Tower::new(p, levels)?),
+            Ok(p) => Inner::Small(Tower::new(SmallP::new(p), levels)?),
             Err(_) => Inner::Big(Tower::new(p, levels)?),
         }))
     }
@@ -147,16 +147,33 @@ trait Base {
     fn inv(&self, a: &Self::E) -> Option<Self::E>;
 }
 
-impl Base for u64 {
+/// Word-sized modulus with a precomputed Barrett constant (moduli <= 2^32 avoid a hardware division).
+#[derive(Clone, Copy)]
+struct SmallP {
+    p: u64,
+    /// floor(2^64 / p) when p <= 2^32, else 0.
+    m: u64,
+    w: usize,
+}
+
+impl SmallP {
+    fn new(p: u64) -> Self {
+        let m = if p <= 1 << 32 { ((1u128 << 64) / p as u128) as u64 } else { 0 };
+        let w = ((64 - (p - 1).leading_zeros()) as usize).div_ceil(8).max(1);
+        Self { p, m, w }
+    }
+}
+
+impl Base for SmallP {
     type E = u64;
     fn width(&self) -> usize {
-        ((64 - (self - 1).leading_zeros()) as usize).div_ceil(8).max(1)
+        self.w
     }
     fn packed(&self) -> bool {
-        *self == 2
+        self.p == 2
     }
     fn prices(&self) -> (u64, u64, u64) {
-        match *self <= 1 << 32 {
+        match self.p <= 1 << 32 {
             true => (150, 80, 4500),
             false => (150, 140, 8000),
         }
@@ -165,10 +182,10 @@ impl Base for u64 {
         let mut buf = [0u8; 8];
         buf[..bytes.len()].copy_from_slice(bytes);
         let v = u64::from_le_bytes(buf);
-        (v < *self).then_some(v)
+        (v < self.p).then_some(v)
     }
     fn encode(&self, e: &u64, out: &mut Vec<u8>) {
-        out.extend_from_slice(&e.to_le_bytes()[..self.width()]);
+        out.extend_from_slice(&e.to_le_bytes()[..self.w]);
     }
     fn zero(&self) -> u64 {
         0
@@ -178,24 +195,30 @@ impl Base for u64 {
     }
     fn add(&self, a: &u64, b: &u64) -> u64 {
         let (s, carry) = a.overflowing_add(*b);
-        if carry || s >= *self { s.wrapping_sub(*self) } else { s }
+        if carry || s >= self.p { s.wrapping_sub(self.p) } else { s }
     }
     fn sub(&self, a: &u64, b: &u64) -> u64 {
-        if a >= b { a - b } else { a + (self - b) }
+        if a >= b { a - b } else { a + (self.p - b) }
     }
     fn mul(&self, a: &u64, b: &u64) -> u64 {
-        match *self <= 1 << 32 {
-            true => a * b % self,
-            false => ((*a as u128 * *b as u128) % *self as u128) as u64,
+        match self.m {
+            0 => ((*a as u128 * *b as u128) % self.p as u128) as u64,
+            m => {
+                // a, b < p <= 2^32, so x < 2^64; q underestimates x / p by at most 1.
+                let x = a.wrapping_mul(*b);
+                let q = ((x as u128 * m as u128) >> 64) as u64;
+                let r = x.wrapping_sub(q.wrapping_mul(self.p));
+                if r >= self.p { r - self.p } else { r }
+            }
         }
     }
     fn inv(&self, a: &u64) -> Option<u64> {
-        let (mut r0, mut r1, mut t0, mut t1) = (*self as i128, *a as i128, 0i128, 1i128);
+        let (mut r0, mut r1, mut t0, mut t1) = (self.p as i128, *a as i128, 0i128, 1i128);
         while r1 != 0 {
             let q = r0 / r1;
             (r0, r1, t0, t1) = (r1, r0 - q * r1, t1, t0 - q * t1);
         }
-        (r0 == 1).then(|| t0.rem_euclid(*self as i128) as u64)
+        (r0 == 1).then(|| t0.rem_euclid(self.p as i128) as u64)
     }
 }
 
@@ -359,6 +382,25 @@ impl<B: Base> Tower<B> {
             return;
         }
         let (k, terms) = &self.levels[t - 1];
+        if t == 1 {
+            // Coefficients are base elements: schoolbook product and reduction without recursion.
+            let r = &mut scratch[..2 * k - 1];
+            r.iter_mut().for_each(|v| *v = self.base.zero());
+            for i in 0..*k {
+                for j in 0..*k {
+                    let p = self.base.mul(&x[i], &y[j]);
+                    r[i + j] = self.base.add(&r[i + j], &p);
+                }
+            }
+            for m in (*k..2 * k - 1).rev() {
+                for (i, c) in terms {
+                    let p = self.base.mul(&c[0], &r[m]);
+                    r[m - k + i] = self.base.add(&r[m - k + i], &p);
+                }
+            }
+            out.clone_from_slice(&r[..*k]);
+            return;
+        }
         let s = x.len() / k;
         let (r, rest) = scratch.split_at_mut((2 * k - 1) * s);
         let (tmp, rest) = rest.split_at_mut(s);
@@ -482,16 +524,26 @@ impl<B: Base> Tower<B> {
         let (t, d) = self.shape(bytes.len(), count)?;
         let w = bytes.len() / count;
         let mut out = Vec::with_capacity(d.saturating_mul(count));
-        for chunk in bytes.chunks(w) {
-            out.extend(self.decode(chunk, d)?);
+        if self.base.packed() {
+            for chunk in bytes.chunks(w) {
+                out.extend(self.decode(chunk, d)?);
+            }
+        } else {
+            for c in bytes.chunks(self.base.width()) {
+                out.push(self.base.decode(c).ok_or_else(|| TxScriptError::InvalidState("field element is not canonical".to_string()))?);
+            }
         }
         Ok((t, d, out))
     }
 
     fn encode_flat(&self, e: &[B::E], d: usize) -> Vec<u8> {
-        let mut out = vec![];
-        for c in e.chunks(d) {
-            out.extend(self.encode(c));
+        let mut out = Vec::with_capacity(e.len().saturating_mul(self.base.width()));
+        if self.base.packed() {
+            for c in e.chunks(d) {
+                out.extend(self.encode(c));
+            }
+        } else {
+            e.iter().for_each(|v| self.base.encode(v, &mut out));
         }
         out
     }
@@ -504,6 +556,12 @@ impl<B: Base> Tower<B> {
             return;
         }
         let dl = l.len();
+        if tl == 0 {
+            for (o, c) in out.iter_mut().zip(h) {
+                *o = self.base.mul(c, &l[0]);
+            }
+            return;
+        }
         for (o, c) in out.chunks_mut(dl).zip(h.chunks(dl)) {
             self.mul_into(tl, c, l, o, scratch);
         }
@@ -830,6 +888,51 @@ mod tests {
         assert_eq!(f.vec_units(VecOp::Fold, &[32, 4, 16, 16], &[]).unwrap(), VEC_FIXED + e(4 + 25) + e(25));
     }
 
+
+    #[test]
+    #[ignore]
+    fn native_timing_probe() {
+        use std::time::Instant;
+        let f = m31_tower();
+        let Inner::Small(t) = &f.0 else { panic!() };
+        let q = |s: u32| enc(&[s % P, (s * 7) % P, (s * 13) % P, (s * 17) % P]);
+        let (a, b) = (q(12345), q(67891));
+        let x = t.decode(&a, 4).unwrap();
+        let y = t.decode(&b, 4).unwrap();
+        let mut out = vec![0u64; 4];
+        let mut scratch = vec![0u64; 16];
+        let n = 200_000;
+        let s0 = Instant::now();
+        for _ in 0..n {
+            t.mul_into(2, std::hint::black_box(&x), std::hint::black_box(&y), &mut out, &mut scratch);
+        }
+        println!("PROBE mul_into QM31 {:.1} ns", s0.elapsed().as_nanos() as f64 / n as f64);
+        let s0 = Instant::now();
+        let mut acc = 1u64;
+        for i in 0..n as u64 {
+            acc = t.base.mul(std::hint::black_box(&acc), &(i | 1));
+        }
+        std::hint::black_box(acc);
+        println!("PROBE base mul {:.2} ns", s0.elapsed().as_nanos() as f64 / n as f64);
+        let s0 = Instant::now();
+        for _ in 0..n / 10 {
+            std::hint::black_box(t.decode(std::hint::black_box(&a), 4).unwrap());
+        }
+        println!("PROBE decode QM31 {:.1} ns", s0.elapsed().as_nanos() as f64 / (n / 10) as f64);
+        let blob: Vec<u8> = (0..1024u32).flat_map(q).collect();
+        let mb: Vec<u8> = (0..1024u32).flat_map(|i| enc(&[i * 31 % P])).collect();
+        let s0 = Instant::now();
+        for _ in 0..20 {
+            std::hint::black_box(f.dot(&blob, &mb, 1024, 1).unwrap());
+        }
+        println!("PROBE dot QM31xM31 per element {:.1} ns", s0.elapsed().as_nanos() as f64 / 20.0 / 1024.0);
+        let s0 = Instant::now();
+        for _ in 0..20 {
+            std::hint::black_box(t.decode_flat(&blob, 1024).unwrap());
+        }
+        println!("PROBE decode_flat per element {:.1} ns", s0.elapsed().as_nanos() as f64 / 20.0 / 1024.0);
+    }
+
     #[test]
     fn widths_follow_the_tower() {
         let f = m31_tower();
@@ -1009,7 +1112,7 @@ mod tests {
     #[test]
     fn big_moduli_agree_with_small_ones() {
         let desc = m31_levels();
-        let small = Tower::new(P as u64, &desc).unwrap();
+        let small = Tower::new(SmallP::new(P as u64), &desc).unwrap();
         let big = Tower::new(BigUint::from(P), &desc).unwrap();
         let mut seed = 7u64;
         let mut next = || {

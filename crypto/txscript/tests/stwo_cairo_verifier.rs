@@ -471,6 +471,9 @@ pub struct Opts {
     /// Phase-4 glue opcodes: OpFieldReduce in the transcript, vectorized DEEP coefficients in the
     /// setup, OpFieldBitProduct + OpFieldDot for query points and FRI twiddles.
     pub v2: bool,
+    /// Phase-6 composition check: gates evaluated level by level with OpGather / OpFieldDot /
+    /// OpFieldBitProduct / OpFieldBatchInv over one value vector (scalar only for thin serial tails).
+    pub v3: bool,
 }
 
 impl Parts {
@@ -490,6 +493,7 @@ pub fn build_opts(pf: &Proof, opts: &Opts) -> Parts {
     let debug = opts.debug;
     let v2 = opts.v2 || std::env::var("STWO_V2").is_ok_and(|v| v == "1");
     USE_REDUCE_OP.with(|c| c.set(v2));
+    let v3 = opts.v3 || std::env::var("STWO_V3").is_ok_and(|v| v == "1");
     let n_queries = pf.c("n_queries") as usize;
     let log_n = pf.c("log_eval_size");
     let log_blowup = pf.c("log_blowup");
@@ -1033,7 +1037,12 @@ pub fn build_opts(pf: &Proof, opts: &Opts) -> Parts {
     mix(&mut g, &mut n_draws);
 
     g.section("transcript, proof-of-work, LogUp, OODS point");
-    emit_ir(&mut g, &ir, &oods_offset, claimed_off);
+    if v3 {
+        assert_eq!(oods_block, claimed_off + 16 * claimed.len(), "claimed sums must precede the OODS block");
+        emit_ir_vec(&mut g, &ir, &oods_offset, claimed_off, oods_block + oods_len - claimed_off);
+    } else {
+        emit_ir(&mut g, &ir, &oods_offset, claimed_off);
+    }
 
     g.section("composition check (translated circuit gates)");
     draw_qm31(&mut g, &mut n_draws);
@@ -2566,6 +2575,501 @@ fn emit_ir(g: &mut G, ir: &[Value], oods_offset: &HashMap<(&str, usize), usize>,
     eprintln!("composition IR: {} ops, peak stack {max_live}", ir.len());
 }
 
+/// Operand of a composition-IR gate after constant folding.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Src {
+    C(Q),
+    /// Index into the initial value vector (claimed sums + OODS block + named transcript values).
+    In(usize),
+    /// IR value id.
+    Val(u64),
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Gate {
+    Add,
+    Sub,
+    Mul,
+    Pmul,
+    Inv,
+}
+
+/// Phase-6 composition check: gates are evaluated level by level over one value vector V
+/// (OpGather of the operands, OpFieldDot for additions/subtractions, OpFieldBitProduct for
+/// products, OpFieldBatchInv for inverse hints); levels with fewer than VEC_LEVEL_MIN gates (the
+/// serial tails: circle-doubling chains and the random-coefficient accumulation) stay scalar.
+const VEC_LEVEL_MIN: usize = 6;
+
+fn emit_ir_vec(g: &mut G, ir: &[Value], oods_offset: &HashMap<(&str, usize), usize>, claimed_off: usize, region_len: usize) {
+    const NAMED: [&str; 4] = ["alpha", "z", "coeff", "px"];
+    let n_region = region_len / 16;
+    let mut consts: HashMap<u64, Q> = HashMap::new();
+    let resolve = |r: &Value, consts: &HashMap<u64, Q>| -> Src {
+        if let Some(v) = r["d"].as_u64() {
+            consts.get(&v).map_or(Src::Val(v), |c| Src::C(*c))
+        } else if let Some(c) = r.get("c") {
+            Src::C(qv(c))
+        } else {
+            let name = r["i"].as_str().unwrap();
+            let k = r["k"].as_u64().unwrap() as usize;
+            match name {
+                "pre" | "trace" | "int" | "intp" | "comp" => {
+                    let off = oods_offset[&(name, k)] - claimed_off;
+                    assert!(off % 16 == 0 && off < region_len);
+                    Src::In(off / 16)
+                }
+                "cs" => Src::In(k),
+                other => {
+                    assert_eq!(k, 0, "named IR input {other} with index {k}");
+                    Src::In(n_region + NAMED.iter().position(|n| *n == other).unwrap_or_else(|| panic!("unknown IR input {other}")))
+                }
+            }
+        }
+    };
+    // (id, gate, a, b) in IR order; eqs as (position in node order, a, b).
+    let mut nodes: Vec<(u64, Gate, Src, Src)> = vec![];
+    let mut eqs: Vec<(Src, Src)> = vec![];
+    let mut eq_after: Vec<usize> = vec![];
+    for (i, op) in ir.iter().enumerate() {
+        let kind = op["op"].as_str().unwrap();
+        if kind == "hint" {
+            let o = &op["o"];
+            let (x, product) = ir[i..]
+                .iter()
+                .find_map(|m| {
+                    (m["op"] == "mul" && (m["a"]["d"] == *o || m["b"]["d"] == *o))
+                        .then(|| (if m["a"]["d"] == *o { m["b"].clone() } else { m["a"].clone() }, m["o"].clone()))
+                })
+                .expect("hint without its inverse constraint");
+            let one = serde_json::json!({"c": [1, 0, 0, 0]});
+            assert!(
+                ir.iter().any(|e| e["op"] == "eq"
+                    && ((e["a"]["d"] == product && e["b"] == one) || (e["b"]["d"] == product && e["a"] == one))),
+                "hint {o} is not an inverse"
+            );
+            let x = resolve(&x, &consts);
+            let id = o.as_u64().unwrap();
+            match x {
+                Src::C(c) => {
+                    consts.insert(id, qinv(c));
+                }
+                _ => nodes.push((id, Gate::Inv, x, x)),
+            }
+            continue;
+        }
+        let (a, b) = (resolve(&op["a"], &consts), resolve(&op["b"], &consts));
+        if kind == "eq" {
+            if let (Src::C(x), Src::C(y)) = (a, b) {
+                assert_eq!(x, y, "constant composition gate equality fails");
+            } else {
+                eqs.push((a, b));
+                eq_after.push(nodes.len());
+            }
+            continue;
+        }
+        let gate = match kind {
+            "add" => Gate::Add,
+            "sub" => Gate::Sub,
+            "mul" => Gate::Mul,
+            "pmul" => Gate::Pmul,
+            other => panic!("unknown gate {other}"),
+        };
+        let id = op["o"].as_u64().unwrap();
+        if let (Src::C(x), Src::C(y)) = (a, b) {
+            let c = match gate {
+                Gate::Add => qadd(x, y),
+                Gate::Sub => qsub(x, y),
+                Gate::Mul => qmul(x, y),
+                _ => std::array::from_fn(|i| mmul(x[i], y[i])),
+            };
+            consts.insert(id, c);
+            continue;
+        }
+        nodes.push((id, gate, a, b));
+    }
+    // Levels (inputs and constants at 0).
+    let mut level: HashMap<u64, usize> = HashMap::new();
+    let lv = |s: &Src, level: &HashMap<u64, usize>| match s {
+        Src::Val(v) => level[v],
+        _ => 0,
+    };
+    let mut per_level: Vec<usize> = vec![0];
+    for &(id, _, a, b) in &nodes {
+        let l = 1 + lv(&a, &level).max(lv(&b, &level));
+        level.insert(id, l);
+        if per_level.len() <= l {
+            per_level.resize(l + 1, 0);
+        }
+        per_level[l] += 1;
+    }
+    let lb = (1..per_level.len()).take_while(|&l| per_level[l] >= VEC_LEVEL_MIN).last().unwrap_or(0);
+    let bulk = |s: &Src, level: &HashMap<u64, usize>| match s {
+        Src::Val(v) => level[v] <= lb,
+        _ => true,
+    };
+    // V layout: region, named values, constants used by the vector part, then level outputs.
+    let mut vidx: HashMap<u64, usize> = HashMap::new();
+    let mut cidx: Vec<Q> = vec![];
+    let n_head = n_region + NAMED.len();
+    let cpos = |c: Q, cidx: &mut Vec<Q>| -> usize {
+        n_head + cidx.iter().position(|x| *x == c).unwrap_or_else(|| {
+            cidx.push(c);
+            cidx.len() - 1
+        })
+    };
+    for &(id, _, a, b) in &nodes {
+        if level[&id] <= lb {
+            for s in [a, b] {
+                if let Src::C(c) = s {
+                    cpos(c, &mut cidx);
+                }
+            }
+        }
+    }
+    let bulk_eqs: Vec<usize> = (0..eqs.len()).filter(|&e| bulk(&eqs[e].0, &level) && bulk(&eqs[e].1, &level)).collect();
+    for &e in &bulk_eqs {
+        for s in [eqs[e].0, eqs[e].1] {
+            if let Src::C(c) = s {
+                cpos(c, &mut cidx);
+            }
+        }
+    }
+    let mut next = n_head + cidx.len();
+    let mut by_level: Vec<Vec<usize>> = vec![vec![]; lb + 1];
+    for (n, &(id, ..)) in nodes.iter().enumerate() {
+        if level[&id] <= lb {
+            by_level[level[&id]].push(n);
+        }
+    }
+    let gate_order = [Gate::Add, Gate::Sub, Gate::Mul, Gate::Inv];
+    for l in 1..=lb {
+        for gt in gate_order {
+            for &n in &by_level[l] {
+                let (id, gate, ..) = nodes[n];
+                assert!(gate != Gate::Pmul, "non-constant pointwise product in the vector part");
+                if gate == gt {
+                    vidx.insert(id, next);
+                    next += 1;
+                }
+            }
+        }
+    }
+    assert!(next < u16::MAX as usize, "value vector too long for OpGather indices");
+    let at = |s: &Src, cidx: &Vec<Q>, vidx: &HashMap<u64, usize>| -> u16 {
+        (match s {
+            Src::C(c) => n_head + cidx.iter().position(|x| x == c).unwrap(),
+            Src::In(i) => *i,
+            Src::Val(v) => vidx[v],
+        }) as u16
+    };
+    let idx_bytes = |v: &[u16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+
+    // V0
+    g.read(claimed_off, region_len);
+    for n in NAMED {
+        g.pick(n);
+        g.widen();
+        g.cat();
+    }
+    if !cidx.is_empty() {
+        g.data(&cidx.iter().flat_map(|c| eq_(*c)).collect::<Vec<u8>>());
+        g.cat();
+    }
+    g.name("IRV");
+    let mut n_vec_ops = 0;
+    for l in 1..=lb {
+        let pick = |gt: Gate| by_level[l].iter().copied().filter(|&n| nodes[n].1 == gt).collect::<Vec<usize>>();
+        let (adds, subs, muls, invs) = (pick(Gate::Add), pick(Gate::Sub), pick(Gate::Mul), pick(Gate::Inv));
+        let mut idx: Vec<u16> = vec![];
+        for &n in adds.iter().chain(&subs) {
+            idx.push(at(&nodes[n].2, &cidx, &vidx));
+            idx.push(at(&nodes[n].3, &cidx, &vidx));
+        }
+        for &n in &muls {
+            idx.push(at(&nodes[n].2, &cidx, &vidx));
+        }
+        for &n in &muls {
+            idx.push(at(&nodes[n].3, &cidx, &vidx));
+        }
+        for &n in &invs {
+            idx.push(at(&nodes[n].2, &cidx, &vidx));
+        }
+        g.pick("IRV");
+        g.data(&idx_bytes(&idx));
+        g.num(16);
+        g.op(OpGather, 3, Some(16 * idx.len()));
+        g.name("IRW");
+        let groups = [!adds.is_empty(), !subs.is_empty(), !muls.is_empty(), !invs.is_empty()].iter().filter(|x| **x).count();
+        // Number of slices still to cut from W; the last one consumes W.
+        let mut left = groups + usize::from(!muls.is_empty());
+        let get = |g: &mut G, from: usize, to: usize, left: &mut usize| {
+            *left -= 1;
+            if *left == 0 {
+                g.take("IRW");
+                if from > 0 || to < g.top().width {
+                    g.substr(from, to);
+                }
+            } else {
+                g.pick("IRW");
+                g.substr(from, to);
+            }
+        };
+        let mut off = 0;
+        for (list, w) in [(&adds, 1u32), (&subs, P - 1)] {
+            if !list.is_empty() {
+                let k = list.len();
+                get(g, off, off + 32 * k, &mut left);
+                off += 32 * k;
+                g.data(&[e4(1), e4(w)].concat());
+                g.num(2);
+                g.num(k as i64);
+                g.op(OpFieldDot, 4, Some(16 * k));
+                n_vec_ops += 1;
+            }
+        }
+        if !muls.is_empty() {
+            let k = muls.len();
+            get(g, off, off + 16 * k, &mut left);
+            get(g, off + 16 * k, off + 32 * k, &mut left);
+            off += 32 * k;
+            g.num(1);
+            g.num(0);
+            g.num(1);
+            g.num(k as i64);
+            g.op(OpFieldBitProduct, 6, Some(16 * k));
+            n_vec_ops += 1;
+        }
+        if !invs.is_empty() {
+            let k = invs.len();
+            get(g, off, off + 16 * k, &mut left);
+            g.num(k as i64);
+            g.op(OpFieldBatchInv, 2, Some(16 * k));
+            n_vec_ops += 1;
+        }
+        for _ in 1..groups {
+            g.cat();
+        }
+        g.take("IRV");
+        g.swap();
+        g.cat();
+        g.name("IRV");
+    }
+    if !bulk_eqs.is_empty() {
+        for side in 0..2 {
+            let idx: Vec<u16> = bulk_eqs.iter().map(|&e| at(if side == 0 { &eqs[e].0 } else { &eqs[e].1 }, &cidx, &vidx)).collect();
+            g.pick("IRV");
+            g.data(&idx_bytes(&idx));
+            g.num(16);
+            g.op(OpGather, 3, Some(16 * idx.len()));
+        }
+        g.check("composition gate equality");
+    }
+
+    // Scalar tail.
+    g.mark("setup: composition scalar tail");
+    let tail: Vec<usize> = (0..nodes.len()).filter(|&n| level[&nodes[n].0] > lb).collect();
+    let tail_eqs: Vec<usize> = (0..eqs.len()).filter(|e| !bulk_eqs.contains(e)).collect();
+    // Accumulation chains acc' = acc * X + y (each link used once) become one OpFieldHorner at the
+    // chain end: coefficients [y_n, ..., y_1, acc_0].
+    let mut cons: HashMap<u64, Vec<usize>> = HashMap::new();
+    for &n in &tail {
+        let (_, gate, a, b) = nodes[n];
+        for s in if gate == Gate::Inv { vec![a] } else { vec![a, b] } {
+            if let Src::Val(v) = s {
+                cons.entry(v).or_default().push(n);
+            }
+        }
+    }
+    for &e in &tail_eqs {
+        for s in [eqs[e].0, eqs[e].1] {
+            if let Src::Val(v) = s {
+                cons.entry(v).or_default().push(usize::MAX);
+            }
+        }
+    }
+    let only = |v: u64, cons: &HashMap<u64, Vec<usize>>| -> Option<usize> {
+        match cons.get(&v).map(|c| c.as_slice()) {
+            Some([k]) if *k != usize::MAX => Some(*k),
+            _ => None,
+        }
+    };
+    let mut skip: Vec<bool> = vec![false; nodes.len()];
+    let mut horner_at: HashMap<usize, (Vec<Src>, Src)> = HashMap::new();
+    for &n in &tail {
+        if skip[n] || nodes[n].1 != Gate::Mul {
+            continue;
+        }
+        for (acc, x) in [(nodes[n].2, nodes[n].3), (nodes[n].3, nodes[n].2)] {
+            if acc == x {
+                continue;
+            }
+            let (mut cur, mut ys, mut members) = (n, vec![], vec![]);
+            loop {
+                let Some(k) = only(nodes[cur].0, &cons) else { break };
+                if nodes[k].1 != Gate::Add {
+                    break;
+                }
+                let y = if nodes[k].2 == Src::Val(nodes[cur].0) { nodes[k].3 } else { nodes[k].2 };
+                members.extend([cur, k]);
+                ys.push(y);
+                match only(nodes[k].0, &cons) {
+                    Some(k2)
+                        if nodes[k2].1 == Gate::Mul
+                            && ((nodes[k2].2 == Src::Val(nodes[k].0) && nodes[k2].3 == x)
+                                || (nodes[k2].3 == Src::Val(nodes[k].0) && nodes[k2].2 == x)) =>
+                    {
+                        cur = k2
+                    }
+                    _ => break,
+                }
+            }
+            if ys.len() >= 4 {
+                let last = *members.last().unwrap();
+                for &mbr in &members {
+                    skip[mbr] = mbr != last;
+                }
+                let mut c: Vec<Src> = ys.into_iter().rev().collect();
+                c.push(acc);
+                horner_at.insert(last, (c, x));
+                break;
+            }
+        }
+    }
+    let n_horner = horner_at.len();
+    let n_horner_gates = skip.iter().filter(|s| **s).count() + n_horner;
+    let n_vector_gates = nodes.len() - tail.len();
+    let tail: Vec<usize> = tail.into_iter().filter(|&n| !skip[n]).collect();
+    let mut t_list: Vec<u16> = vec![];
+    let mut uses: HashMap<u64, usize> = HashMap::new();
+    {
+        let mut note = |s: &Src, t_list: &mut Vec<u16>| match s {
+            Src::C(_) => {}
+            Src::Val(v) if level[v] > lb => *uses.entry(*v).or_default() += 1,
+            s => {
+                let i = at(s, &cidx, &vidx);
+                if !t_list.contains(&i) {
+                    t_list.push(i);
+                }
+            }
+        };
+        for &n in &tail {
+            if let Some((c, x)) = horner_at.get(&n) {
+                for s in c.iter().chain([x]) {
+                    note(s, &mut t_list);
+                }
+                continue;
+            }
+            note(&nodes[n].2, &mut t_list);
+            if nodes[n].1 != Gate::Inv {
+                note(&nodes[n].3, &mut t_list);
+            }
+        }
+        for &e in &tail_eqs {
+            note(&eqs[e].0, &mut t_list);
+            note(&eqs[e].1, &mut t_list);
+        }
+    }
+    if t_list.is_empty() {
+        g.drop_slot("IRV");
+    } else {
+        g.take("IRV");
+        g.data(&idx_bytes(&t_list));
+        g.num(16);
+        g.op(OpGather, 3, Some(16 * t_list.len()));
+        g.name("IRT");
+    }
+    let operand = |g: &mut G, s: &Src, uses: &mut HashMap<u64, usize>| match s {
+        Src::C(c) => {
+            if c[1..] == [0; 3] {
+                g.data(&e4(c[0]));
+            } else if c[2..] == [0; 2] {
+                g.data(&ept([c[0], c[1]]));
+            } else {
+                g.data(&eq_(*c));
+            }
+        }
+        Src::Val(v) if level[v] > lb => {
+            let u = uses.get_mut(v).unwrap();
+            *u -= 1;
+            if *u == 0 { g.take(&format!("v{v}")) } else { g.pick(&format!("v{v}")) }
+        }
+        s => {
+            let i = at(s, &cidx, &vidx);
+            let j = t_list.iter().position(|x| *x == i).unwrap();
+            g.pick("IRT");
+            g.substr(16 * j, 16 * j + 16);
+        }
+    };
+    let mut e_next = 0;
+    let emit_eqs_upto = |g: &mut G, upto: usize, uses: &mut HashMap<u64, usize>, e_next: &mut usize| {
+        while *e_next < tail_eqs.len() && eq_after[tail_eqs[*e_next]] <= upto {
+            let (a, b) = eqs[tail_eqs[*e_next]];
+            operand(g, &a, uses);
+            g.widen();
+            operand(g, &b, uses);
+            g.widen();
+            g.check("composition gate equality");
+            *e_next += 1;
+        }
+    };
+    for &n in &tail {
+        emit_eqs_upto(g, n, &mut uses, &mut e_next);
+        let (id, gate, a, b) = nodes[n];
+        if let Some((c, x)) = horner_at.get(&n) {
+            for (i, s) in c.iter().enumerate() {
+                operand(g, s, &mut uses);
+                g.widen();
+                if i > 0 {
+                    g.cat();
+                }
+            }
+            operand(g, x, &mut uses);
+            g.widen();
+            g.num(c.len() as i64);
+            g.op(OpFieldHorner, 3, Some(16));
+            g.name(&format!("v{id}"));
+            continue;
+        }
+        operand(g, &a, &mut uses);
+        if gate == Gate::Inv {
+            g.inv();
+        } else {
+            operand(g, &b, &mut uses);
+            match gate {
+                Gate::Add => g.f(OpFieldAdd),
+                Gate::Sub => g.f(OpFieldSub),
+                Gate::Mul => g.f(OpFieldMul),
+                Gate::Pmul => pointwise_mul(g),
+                Gate::Inv => unreachable!(),
+            }
+        }
+        g.name(&format!("v{id}"));
+    }
+    emit_eqs_upto(g, usize::MAX, &mut uses, &mut e_next);
+    if !t_list.is_empty() {
+        g.drop_slot("IRT");
+    }
+    let dead: Vec<String> = g.st.iter().filter_map(|s| s.name.clone()).filter(|n| n.starts_with('v')).collect();
+    for n in dead {
+        g.drop_slot(&n);
+    }
+    eprintln!(
+        "composition IR (vector): {} gates -> {} after folding ({} folded constants), {} vector levels ({} vector ops, {} gates), {} scalar tail gates ({} Horner chains replacing {} gates), {} vector eqs, {} scalar eqs, V {} elements",
+        ir.len(),
+        nodes.len(),
+        consts.len(),
+        lb,
+        n_vec_ops,
+        n_vector_gates,
+        tail.len(),
+        n_horner,
+        n_horner_gates,
+        bulk_eqs.len(),
+        tail_eqs.len(),
+        next
+    );
+}
+
 fn pointwise_mul(g: &mut G) {
     g.widen();
     g.name("pb");
@@ -3260,7 +3764,7 @@ fn onetx_covenant() {
 
 fn onetx_covenant_with(pf: &Proof, v2: bool) {
     let n_queries = pf.c("n_queries") as usize;
-    let b = build_opts(pf, &Opts { debug: false, vector: true, onetx: vec![n_queries], onetx_receipt: true, v2 });
+    let b = build_opts(pf, &Opts { debug: false, vector: true, onetx: vec![n_queries], onetx_receipt: true, v2, v3: false });
     let built = &b.onetx[0].1;
     let mut l = Ledger::default();
     let funding = l.fund(1, VALUE + FEE);

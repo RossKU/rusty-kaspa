@@ -499,3 +499,129 @@ fn vector_price_vs_time() {
     let rate2 = schnorr_ns().median / EngineFlags::default().sigop_script_units.0 as f64;
     println!("SCHNORR rate (after) {rate2:.4} ns/unit");
 }
+
+/// OpFieldDefine for M31^6 = CM31[y]/(y^3 - 5i) (phase 6).
+pub fn define_m31_6(s: &mut Vec<u8>) {
+    data(s, &e4(P));
+    data(s, &[&[2u8][..], &e4(P - 1), &e4(0), &[3], &e4(0), &e4(5), &e4(0), &e4(0), &e4(0), &e4(0)].concat());
+    s.push(OpFieldDefine);
+}
+
+/// Phase 6: the composition-check shapes (QM31) and every field opcode over M31^6, with QM31
+/// references interleaved in the same run.
+pub fn phase6_cases() -> Vec<Case> {
+    let mut cases = vec![];
+    let ext = |deg: usize, n: usize, seed: u32| {
+        (0..n as u32).flat_map(|i| (0..deg as u32).flat_map(move |j| e4((seed + 31 * i + j).wrapping_mul(2654435761) % P))).collect::<Vec<u8>>()
+    };
+    let mblob = |n: usize, seed: u32| (0..n as u32).flat_map(|i| e4((seed + i) * 7919 % P)).collect::<Vec<u8>>();
+    type Def = fn(&mut Vec<u8>);
+    let fields: [(&str, usize, Def); 2] = [("QM31", 4, define_m31), ("M31^6", 6, define_m31_6)];
+    for (fname, deg, def) in fields {
+        // Scalar ops.
+        let mut field_case = |name: String, a: Vec<u8>, b: Option<Vec<u8>>, op: u8, n: usize| {
+            let mut prelude = vec![];
+            def(&mut prelude);
+            data(&mut prelude, &a);
+            let (body, base, depth) = match b {
+                Some(b) => {
+                    data(&mut prelude, &b);
+                    (vec![Op2Dup, op, OpDrop], vec![Op2Dup, Op2Drop], 2)
+                }
+                None => (vec![OpDup, op, OpDrop], vec![OpDup, OpDrop], 1),
+            };
+            cases.push(Case { name, prelude, depth, body, base, n });
+        };
+        field_case(format!("{fname} add"), ext(deg, 1, 1), Some(ext(deg, 1, 2)), OpFieldAdd, 4000);
+        field_case(format!("{fname} mul"), ext(deg, 1, 1), Some(ext(deg, 1, 2)), OpFieldMul, 4000);
+        field_case(format!("{fname} x M31 mul"), ext(deg, 1, 1), Some(e4(77)), OpFieldMul, 4000);
+        field_case(format!("{fname} inv"), ext(deg, 1, 3), None, OpFieldInv, 1000);
+        let mut two = |name: String, a: Vec<u8>, b: Vec<u8>, args: Vec<i64>, op: u8, iters: usize| {
+            let mut prelude = vec![];
+            def(&mut prelude);
+            data(&mut prelude, &a);
+            data(&mut prelude, &b);
+            let mut av = vec![];
+            for x in &args {
+                num(&mut av, *x);
+            }
+            let drops: Vec<u8> = std::iter::repeat_n(OpDrop, args.len()).collect();
+            let body = [vec![Op2Dup], av.clone(), vec![op, OpDrop]].concat();
+            let base = [vec![Op2Dup], av, drops, vec![Op2Drop]].concat();
+            cases.push(Case { name, prelude, depth: 2, body, base, n: iters });
+        };
+        for n in [64usize, 399] {
+            two(format!("Dot {fname}xM31 n={n}"), ext(deg, n, 1), mblob(n, 3), vec![n as i64, 1], OpFieldDot, 300);
+        }
+        for n in [4usize, 64] {
+            two(format!("Dot {fname}x{fname} n={n}"), ext(deg, n, 1), ext(deg, n, 9), vec![n as i64, 1], OpFieldDot, 500);
+        }
+        // Composition-check shapes: row sums (n=2) and elementwise products (BitProduct n=1, q=1).
+        for m in [16usize, 64, 256] {
+            two(format!("Dot {fname}xM31 rows n=2 m={m}"), ext(deg, 2 * m, 1), mblob(2, 3), vec![2, m as i64], OpFieldDot, 300);
+            two(format!("BitProduct {fname} n=1 m={m}"), ext(deg, m, 1), ext(deg, m, 5), vec![1, 0, 1, m as i64], OpFieldBitProduct, 300);
+        }
+        two(format!("BitProduct {fname} n=12 m=2"), ext(deg, 2, 1), ext(deg, 24, 5), vec![(1 << 12) - 1, 0, 12, 2], OpFieldBitProduct, 500);
+        for n in [8usize, 56, 128] {
+            two(format!("Horner {fname} n={n}"), ext(deg, n, 2), ext(deg, 1, 77), vec![n as i64], OpFieldHorner, 500);
+        }
+        let mut unary = |name: String, op: u8, v: Vec<u8>, n: usize, iters: usize| {
+            let mut prelude = vec![];
+            def(&mut prelude);
+            data(&mut prelude, &v);
+            let mut args = vec![];
+            num(&mut args, n as i64);
+            let body = [vec![OpDup], args.clone(), vec![op, OpDrop]].concat();
+            let base = [vec![OpDup], args, vec![Op2Drop]].concat();
+            cases.push(Case { name, prelude, depth: 1, body, base, n: iters });
+        };
+        for n in [1usize, 13, 64] {
+            unary(format!("BatchInv {fname} n={n}"), OpFieldBatchInv, ext(deg, n, 21), n, 300);
+        }
+        for n in [16usize, 407] {
+            unary(format!("Powers {fname} n={n}"), OpFieldPowers, ext(deg, 1, 5), n, 300);
+        }
+        for s in [1u32, 2, 4] {
+            let n = 1usize << s;
+            let mut prelude = vec![];
+            def(&mut prelude);
+            let values = ext(deg, n, 40);
+            data(&mut prelude, &values);
+            data(&mut prelude, &mblob(n - 1, 11));
+            data(&mut prelude, &ext(deg, 1, 99));
+            data(&mut prelude, &values[4 * deg..8 * deg]);
+            let mut pos = vec![];
+            num(&mut pos, 1);
+            let copies = vec![0x53, OpPick, 0x53, OpPick, 0x53, OpPick, 0x53, OpPick];
+            let body = [copies.clone(), pos.clone(), vec![OpFieldFold, OpDrop]].concat();
+            let base = [copies, pos, vec![OpDrop, Op2Drop, Op2Drop]].concat();
+            cases.push(Case { name: format!("Fold {fname} s={s}"), prelude, depth: 4, body, base, n: 500 });
+        }
+    }
+    // Gather from the composition value vector (1749 x 16 B) and its tail list.
+    for n in [64usize, 300] {
+        let mut prelude = vec![];
+        data(&mut prelude, &ext(4, 1749, 1));
+        let idx: Vec<u8> = (0..n as u16).flat_map(|i| (i * 37 % 1749).to_le_bytes()).collect();
+        data(&mut prelude, &idx);
+        let mut args = vec![];
+        num(&mut args, 16);
+        let body = [vec![Op2Dup], args.clone(), vec![OpGather, OpDrop]].concat();
+        let base = [vec![Op2Dup], args, vec![Op2Drop, OpDrop]].concat();
+        cases.push(Case { name: format!("Gather 16B src=1749 n={n}"), prelude, depth: 2, body, base, n: 500 });
+    }
+    cases
+}
+
+#[test]
+#[ignore]
+fn phase6_price_vs_time() {
+    let rate = schnorr_ns().median / EngineFlags::default().sigop_script_units.0 as f64;
+    println!("SCHNORR rate {rate:.4} ns/unit");
+    for c in phase6_cases() {
+        let r = measure(&c);
+        print_row(&r, rate);
+    }
+    let rate2 = schnorr_ns().median / EngineFlags::default().sigop_script_units.0 as f64;
+    println!("SCHNORR rate (after) {rate2:.4} ns/unit");
+}

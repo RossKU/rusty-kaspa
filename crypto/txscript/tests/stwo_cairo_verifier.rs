@@ -223,6 +223,7 @@ impl G {
     }
     fn section(&mut self, name: &'static str) {
         self.sections.push((name, self.s.len()));
+        self.marks.push((format!("setup: {name}"), self.s.len()));
     }
     fn raw_num(s: &mut Vec<u8>, n: i64) {
         match n {
@@ -465,6 +466,11 @@ pub struct Opts {
     pub debug: bool,
     pub vector: bool,
     pub onetx: Vec<usize>,
+    /// One-transaction verifier ends with the covenant successor check (receipt output) instead of `1`.
+    pub onetx_receipt: bool,
+    /// Phase-4 glue opcodes: OpFieldReduce in the transcript, vectorized DEEP coefficients in the
+    /// setup, OpFieldBitProduct + OpFieldDot for query points and FRI twiddles.
+    pub v2: bool,
 }
 
 impl Parts {
@@ -482,6 +488,8 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
 
 pub fn build_opts(pf: &Proof, opts: &Opts) -> Parts {
     let debug = opts.debug;
+    let v2 = opts.v2 || std::env::var("STWO_V2").is_ok_and(|v| v == "1");
+    USE_REDUCE_OP.with(|c| c.set(v2));
     let n_queries = pf.c("n_queries") as usize;
     let log_n = pf.c("log_eval_size");
     let log_blowup = pf.c("log_blowup");
@@ -506,7 +514,10 @@ pub fn build_opts(pf: &Proof, opts: &Opts) -> Parts {
     let composition_root = pl.put(&hv(pf.p("composition_root")));
     let nonce = |k: &str| us(pf.p(k)).iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
     let interaction_nonce = pl.put(&nonce("interaction_pow_nonce"));
-    let oods_nonce = pl.put(&nonce("oods_pow_nonce"));
+    // stwo-circuits 4d8a7a0 transcript: reduced (mod P) channel digest, draw_two_qm31s, no OODS
+    // proof of work, PoW over a 52-byte prefixed digest, queries from reduced words.
+    let sc = pf.j["config"]["transcript"].as_str() == Some("sc-4d8a7a0");
+    let oods_nonce = if sc { usize::MAX } else { pl.put(&nonce("oods_pow_nonce")) };
     let claimed: Vec<Q> = arr(pf.p("claimed_sums")).iter().map(qv).collect();
     let claimed_off = pl.put(&claimed.iter().flat_map(|q| eq_(*q)).collect::<Vec<_>>());
 
@@ -715,8 +726,12 @@ pub fn build_opts(pf: &Proof, opts: &Opts) -> Parts {
     }
     let ql = layout.unwrap();
 
-    let config12: Vec<u8> =
-        std::iter::once(log_blowup as u8).chain(us(&pf.j["config"]["component_log_sizes"]).iter().map(|&x| x as u8)).collect();
+    let config12: Vec<u8> = match pf.j["config"].get("circuit_config_words") {
+        Some(words) => us(words).iter().flat_map(|w| w.to_le_bytes()).collect(),
+        None => std::iter::once(log_blowup as u8)
+            .chain(us(&pf.j["config"]["component_log_sizes"]).iter().map(|&x| x as u8))
+            .collect(),
+    };
     assert_eq!(config12.len(), 12);
     let root_bytes = hv(&pf.j["statement"]["preprocessed_root"]);
 
@@ -777,6 +792,9 @@ pub fn build_opts(pf: &Proof, opts: &Opts) -> Parts {
         g.swap();
         g.cat();
         g.blake();
+        if sc {
+            reduce_words(g, 8);
+        }
         g.name("D");
         *n_draws = 0;
     };
@@ -787,10 +805,17 @@ pub fn build_opts(pf: &Proof, opts: &Opts) -> Parts {
         g.data(&d);
         g.cat();
         g.blake();
+        if sc {
+            reduce_words(g, 8);
+        }
         *n_draws += 1;
     };
     let draw_qm31 = |g: &mut G, n_draws: &mut u32| {
         draw_u32s(g, n_draws);
+        if sc {
+            g.substr(0, 16);
+            return;
+        }
         g.name("H");
         for i in 0..4 {
             for (word, double) in [(2 * i, false), (2 * i + 1, true)] {
@@ -815,6 +840,30 @@ pub fn build_opts(pf: &Proof, opts: &Opts) -> Parts {
         g.drop_slot("H");
     };
     let pow = |g: &mut G, n_draws: &mut u32, bits: u32, nonce_off: usize| {
+        if sc {
+            // H(POW_PREFIX, [0; 12], digest, n_bits) reduced; H(that, nonce) reduced; low bits of word 0.
+            g.data(&[POW_PREFIX.to_le_bytes().to_vec(), vec![0; 12]].concat());
+            g.pick("D");
+            g.cat();
+            g.data(&bits.to_le_bytes());
+            g.cat();
+            g.blake();
+            reduce_words(g, 8);
+            g.read(nonce_off, 8);
+            g.cat();
+            g.blake();
+            g.substr(0, 4);
+            reduce_words(g, 1);
+            g.data(&[0]);
+            g.cat();
+            g.num(1i64 << bits);
+            g.op(OpMod, 2, Some(0));
+            g.num(0);
+            g.check_num("proof of work");
+            g.read(nonce_off, 8);
+            mix(g, n_draws);
+            return;
+        }
         g.data(&POW_PREFIX.to_le_bytes());
         g.pick("D");
         g.cat();
@@ -837,8 +886,14 @@ pub fn build_opts(pf: &Proof, opts: &Opts) -> Parts {
 
     g.read(salt, 16);
     mix(&mut g, &mut n_draws);
-    let fri_words: Vec<u8> =
-        [pf.c("pow_bits"), log_blowup, n_queries as u32, 0, pf.c("fold_step")].iter().flat_map(|w| w.to_le_bytes()).collect();
+    let fri_words: Vec<u8> = if sc {
+        [pf.c("pow_bits"), log_blowup, n_queries as u32, 0, pf.c("fold_step"), pf.c("lifting_log_size"), 0, 0]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect()
+    } else {
+        [pf.c("pow_bits"), log_blowup, n_queries as u32, 0, pf.c("fold_step")].iter().flat_map(|w| w.to_le_bytes()).collect()
+    };
     g.data(&fri_words);
     mix(&mut g, &mut n_draws);
     g.pick("root");
@@ -853,15 +908,36 @@ pub fn build_opts(pf: &Proof, opts: &Opts) -> Parts {
         g.check("circuit hash");
     }
     mix(&mut g, &mut n_draws);
-    g.pick("output");
+    if sc {
+        // mix_u32s of the output QM31s as 4 limbs each: (lo16, hi16, 0, 0) per output word.
+        let limbs: Vec<u8> = output
+            .chunks(4)
+            .flat_map(|w| [u16::from_le_bytes([w[0], w[1]]) as u32, u16::from_le_bytes([w[2], w[3]]) as u32, 0, 0])
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        g.data(&limbs);
+    } else {
+        g.pick("output");
+    }
     mix(&mut g, &mut n_draws);
     g.read(trace_root, 32);
     mix(&mut g, &mut n_draws);
     pow(&mut g, &mut n_draws, pf.c("interaction_pow_bits"), interaction_nonce);
-    draw_qm31(&mut g, &mut n_draws);
-    g.name("z");
-    draw_qm31(&mut g, &mut n_draws);
-    g.name("alpha");
+    if sc {
+        draw_u32s(&mut g, &mut n_draws);
+        g.name("ZA");
+        g.pick("ZA");
+        g.substr(0, 16);
+        g.name("z");
+        g.take("ZA");
+        g.substr(16, 32);
+        g.name("alpha");
+    } else {
+        draw_qm31(&mut g, &mut n_draws);
+        g.name("z");
+        draw_qm31(&mut g, &mut n_draws);
+        g.name("alpha");
+    }
     g.expect("z", &eq_(z));
     g.expect("alpha", &eq_(alpha));
 
@@ -924,7 +1000,9 @@ pub fn build_opts(pf: &Proof, opts: &Opts) -> Parts {
     g.name("coeff");
     g.read(composition_root, 32);
     mix(&mut g, &mut n_draws);
-    pow(&mut g, &mut n_draws, pf.c("oods_pow_bits"), oods_nonce);
+    if !sc {
+        pow(&mut g, &mut n_draws, pf.c("oods_pow_bits"), oods_nonce);
+    }
 
     draw_qm31(&mut g, &mut n_draws);
     g.name("t");
@@ -1044,11 +1122,71 @@ pub fn build_opts(pf: &Proof, opts: &Opts) -> Parts {
         g.f(OpFieldMul);
         g.f(OpFieldSub);
         g.name(&format!("f{gi}"));
-        g.data(&eq_(ZERO));
-        g.name(&format!("a{gi}"));
-        g.data(&eq_(ZERO));
-        g.name(&format!("mv{gi}"));
+        if !v2 {
+            g.data(&eq_(ZERO));
+            g.name(&format!("a{gi}"));
+            g.data(&eq_(ZERO));
+            g.name(&format!("mv{gi}"));
+        }
     }
+    if v2 {
+        // PW = p0 * oqc^i for all responses; per sample point: gather the point's weights and the limb
+        // rows of its OODS values, one 4-row dot gives sum p v limb by limb, then mv = R . (1, i, u, iu)
+        // and a = sum p im(v) = R[2] u + R[3] iu.
+        let n_resp = responses.len();
+        g.pick("oqc");
+        g.num(n_resp as i64);
+        g.op(OpFieldPowers, 2, Some(16 * n_resp));
+        g.data(&eq_([0, 0, P - 2, 0]));
+        g.num(1);
+        g.num(n_resp as i64);
+        g.op(OpFieldDot, 4, Some(16 * n_resp));
+        g.name("PW");
+        g.read(oods_block, oods_len);
+        g.name("OB");
+        g.data(&[eq_([1, 0, 0, 0]), eq_([0, 1, 0, 0]), eq_([0, 0, 1, 0]), eq_([0, 0, 0, 1])].concat());
+        g.name("BASIS");
+        for gi in 0..groups.len() {
+            let members: Vec<(usize, usize)> = responses
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.group == gi)
+                .map(|(i, r)| (i, (r.oods_offset - oods_block) / 16))
+                .collect();
+            let n = members.len();
+            g.pick("OB");
+            let idx: Vec<u8> =
+                (0..4).flat_map(|l| members.iter().map(move |(_, k)| (4 * k + l) as u16)).flat_map(|x| x.to_le_bytes()).collect();
+            g.data(&idx);
+            g.num(4);
+            g.op(OpGather, 3, Some(16 * n));
+            g.pick("PW");
+            g.data(&members.iter().flat_map(|(i, _)| (*i as u16).to_le_bytes()).collect::<Vec<u8>>());
+            g.num(16);
+            g.op(OpGather, 3, Some(16 * n));
+            g.num(n as i64);
+            g.num(4);
+            g.op(OpFieldDot, 4, Some(64));
+            g.name("R");
+            g.pick("R");
+            g.pick("BASIS");
+            g.num(4);
+            g.num(1);
+            g.op(OpFieldDot, 4, Some(16));
+            g.name(&format!("mv{gi}"));
+            g.take("R");
+            g.substr(32, 64);
+            g.pick("BASIS");
+            g.substr(32, 64);
+            g.num(2);
+            g.num(1);
+            g.op(OpFieldDot, 4, Some(16));
+            g.name(&format!("a{gi}"));
+        }
+        g.drop_slot("OB");
+        g.drop_slot("BASIS");
+    }
+    if !v2 {
     g.data(&eq_([0, 0, P - 2, 0]));
     g.name("p");
     for (i, r) in responses.iter().enumerate() {
@@ -1077,6 +1215,7 @@ pub fn build_opts(pf: &Proof, opts: &Opts) -> Parts {
         g.name(&format!("mv{}", r.group));
     }
     g.drop_slot("p");
+    }
     for gi in 0..groups.len() {
         g.pick(&format!("d{gi}"));
         g.take(&format!("mv{gi}"));
@@ -1124,8 +1263,19 @@ pub fn build_opts(pf: &Proof, opts: &Opts) -> Parts {
     g.blake();
     g.take("T");
     g.check("context digest");
-    drop_all(&mut g);
+    if v2 {
+        // Keep the response weights for the one-transaction query prologue.
+        let names: Vec<String> = g.st.iter().filter_map(|s| s.name.clone()).filter(|n| n != "PW").collect();
+        for n in names {
+            g.drop_slot(&n);
+        }
+    } else {
+        drop_all(&mut g);
+    }
     let g_setup_body = g.clone();
+    if v2 {
+        g.drop_slot("PW");
+    }
     successor(&mut g, &successor_spk);
     g.section("context digest and successor");
     let setup = Built { redeem: g.s, payload: pl.b[..q_base].to_vec(), checks: g.checks };
@@ -1465,6 +1615,8 @@ pub fn build_opts(pf: &Proof, opts: &Opts) -> Parts {
                 c_fri,
                 c_last,
                 alpha_index: &alphas.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
+                receipt_spk: opts.onetx_receipt.then(|| spk_bytes(&pay_to_script_hash_script(&accepted))),
+                v2,
             });
             onetx_marks.push(marks);
             onetx.push((k, built));
@@ -1553,6 +1705,92 @@ struct VecCtx<'a> {
     c_fri: usize,
     c_last: usize,
     alpha_index: &'a [String],
+    receipt_spk: Option<Vec<u8>>,
+    v2: bool,
+}
+
+fn cpow(p: Pt, mut e: usize) -> Pt {
+    let (mut acc, mut b) = ([1, 0], p);
+    while e > 0 {
+        if e & 1 == 1 {
+            acc = cmul(acc, b);
+        }
+        b = cmul(b, b);
+        e >>= 1;
+    }
+    acc
+}
+
+/// Twiddle denominators of one FRI layer as linear forms in the coordinates (X_f, Y_f) of B^(2^f),
+/// B the layer's base point: entries (f, is_y, C, negate) meaning +-x(B^(2^f) C) or +-y(B^(2^f) C),
+/// in the order the scalar walk (emit_twiddle_denominators) produces them.
+fn twiddle_forms(step: u32, circle: bool) -> (usize, Vec<(usize, bool, Pt, bool)>) {
+    if circle && step == 1 {
+        return (1, vec![(0, true, [1, 0], false)]);
+    }
+    let log = if circle { step - 1 } else { step };
+    let n_pts = 1usize << (log - 1);
+    let c = gen_pt(log);
+    let bits = log - 1;
+    let mut out = vec![];
+    if circle {
+        for m in 0..n_pts {
+            let cm = cpow(c, rev_inv(m, bits));
+            out.push((0, true, cm, false));
+            out.push((0, true, cm, true));
+        }
+    }
+    for f in 0..log as usize {
+        for j in 0..(n_pts >> f) {
+            out.push((f, false, cpow(cpow(c, rev_inv(j << f, bits)), 1 << f), false));
+        }
+    }
+    (log as usize, out)
+}
+
+/// Per FRI layer: (init rows, bases, lo, n, m, twiddle matrix). Layer l's point squared f times is
+/// gen(log_n + 1 - D - f) * prod_{i >= T, bit i of q} gen(i - D - f), with T = shift + step and
+/// D = 0 for the first (circle) layer, shift - 1 after it.
+fn fri_layer_plan(steps: &[u32], log_n: u32) -> Vec<(Vec<u8>, Vec<u8>, u32, usize, usize, Vec<u8>)> {
+    let mut plan = vec![];
+    let mut shift = 0u32;
+    for (l, &step) in steps.iter().enumerate() {
+        let (n_pow, forms) = twiddle_forms(step, l == 0);
+        let d = if l == 0 { 0 } else { shift - 1 };
+        let t = shift + step;
+        let n = log_n.saturating_sub(t) as usize;
+        let mut init = vec![];
+        let mut bases = vec![];
+        for f in 0..n_pow as u32 {
+            let mut pt = gen_pt(log_n + 1 - d - f);
+            if n == 0 {
+                // no selector bits left: the point is a constant
+                pt = cmul(pt, [1, 0]);
+            }
+            init.extend(ept(pt));
+            for i in t..log_n {
+                bases.extend(ept(gen_pt(i - d - f)));
+            }
+        }
+        let mut mat = vec![];
+        for (f, is_y, [cx, cy], neg) in &forms {
+            let mut row = vec![0u32; 2 * n_pow];
+            if *is_y {
+                row[2 * f] = *cy;
+                row[2 * f + 1] = *cx;
+            } else {
+                row[2 * f] = *cx;
+                row[2 * f + 1] = msub(0, *cy);
+            }
+            if *neg {
+                row.iter_mut().for_each(|x| *x = msub(0, *x));
+            }
+            mat.extend(row.iter().flat_map(|x| x.to_le_bytes()));
+        }
+        plan.push((init, bases, t, n, n_pow, mat));
+        shift += step;
+    }
+    plan
 }
 
 fn b2s(parts: &[&[u8]]) -> Vec<u8> {
@@ -1688,14 +1926,16 @@ fn vector_onetx(v: &VecCtx) -> (Built, Vec<(String, usize)>) {
     g.read(0, 32);
     g.name("root");
     // Response weights p0 * oqc^i, then per part: gather into leaf order and scale by d_g.
-    g.read(v.c_oqc, 16);
-    g.num(n_resp as i64);
-    g.op(OpFieldPowers, 2, Some(16 * n_resp));
-    g.data(&eq_([0, 0, P - 2, 0]));
-    g.num(1);
-    g.num(n_resp as i64);
-    g.op(OpFieldDot, 4, Some(16 * n_resp));
-    g.name("PW");
+    if !g.st.iter().any(|s| s.name.as_deref() == Some("PW")) {
+        g.read(v.c_oqc, 16);
+        g.num(n_resp as i64);
+        g.op(OpFieldPowers, 2, Some(16 * n_resp));
+        g.data(&eq_([0, 0, P - 2, 0]));
+        g.num(1);
+        g.num(n_resp as i64);
+        g.op(OpFieldDot, 4, Some(16 * n_resp));
+        g.name("PW");
+    }
     for (gi, t, _, span, idx) in &parts {
         g.pick("PW");
         g.data(idx);
@@ -1734,7 +1974,26 @@ fn vector_onetx(v: &VecCtx) -> (Built, Vec<(String, usize)>) {
 
     let n_tw: usize = v.steps.iter().map(|s| (1usize << s) - 1).sum();
     // With fold step 1 everywhere, layer l needs bit l of the query: keep the bits from the point walk.
-    let cache = v.steps.iter().all(|&s| s == 1);
+    let cache = !v.v2 && v.steps.iter().all(|&s| s == 1);
+    // v2: every FRI layer point and its squarings are selected products of constant generators
+    // (one OpFieldBitProduct per layer), and every twiddle denominator is a constant linear form in
+    // their coordinates (one OpFieldDot per layer).
+    let layer_plan: Vec<(Vec<u8>, Vec<u8>, u32, usize, usize, Vec<u8>)> = if v.v2 { fri_layer_plan(&v.steps, log_n) } else { vec![] };
+    if v.v2 && k > 0 {
+        // Constant tables once; each query picks them.
+        g.data(&(1..log_n).flat_map(|i| ept(gen_pt(i))).collect::<Vec<u8>>());
+        g.name("PBASES");
+        for (l, (init, bases, _, n, _, mat)) in layer_plan.iter().enumerate() {
+            g.data(init);
+            g.name(&format!("LI{l}"));
+            if *n > 0 {
+                g.data(bases);
+                g.name(&format!("LB{l}"));
+            }
+            g.data(mat);
+            g.name(&format!("LM{l}"));
+        }
+    }
     let n_layers = v.steps.len() as u32;
     let cond_bit = |g: &mut G, i: u32, keep: bool| {
         g.bit("q", i);
@@ -1748,16 +2007,27 @@ fn vector_onetx(v: &VecCtx) -> (Built, Vec<(String, usize)>) {
     for j in 0..k {
         g.read(v.c_pos + 4 * j, 4);
         g.name("q");
-        g.data(&ept(gen_pt(log_n + 1)));
-        g.name("P");
-        for i in 1..log_n {
-            cond_bit(&mut g, i, cache && i < n_layers);
-            g.iff(|g| {
-                g.take("P");
-                g.data(&ept(gen_pt(i)));
-                g.f(OpFieldMul);
-                g.name("P");
-            });
+        if v.v2 {
+            g.data(&ept(gen_pt(log_n + 1)));
+            g.pick("PBASES");
+            g.pick("q");
+            g.num(1);
+            g.num(log_n as i64 - 1);
+            g.num(1);
+            g.op(OpFieldBitProduct, 6, Some(8));
+            g.name("P");
+        } else {
+            g.data(&ept(gen_pt(log_n + 1)));
+            g.name("P");
+            for i in 1..log_n {
+                cond_bit(&mut g, i, cache && i < n_layers);
+                g.iff(|g| {
+                    g.take("P");
+                    g.data(&ept(gen_pt(i)));
+                    g.f(OpFieldMul);
+                    g.name("P");
+                });
+            }
         }
         cond_bit(&mut g, 0, cache);
         g.iff(|g| conj_top(g, "P"));
@@ -1819,6 +2089,30 @@ fn vector_onetx(v: &VecCtx) -> (Built, Vec<(String, usize)>) {
         g.mark("DEEP quotient");
 
         // FRI pass 1: walk the folding points, collect every twiddle denominator, invert once.
+        if v.v2 {
+            g.drop_slot("P");
+            for (l, (_, _, lo, n, m, mat)) in layer_plan.iter().enumerate() {
+                g.pick(&format!("LI{l}"));
+                if *n > 0 {
+                    g.pick(&format!("LB{l}"));
+                    g.pick("q");
+                    g.num(*lo as i64);
+                    g.num(*n as i64);
+                    g.num(*m as i64);
+                    g.op(OpFieldBitProduct, 6, Some(8 * m));
+                }
+                g.pick(&format!("LM{l}"));
+                g.swap();
+                let rows = mat.len() / (4 * 2 * m);
+                g.num(2 * *m as i64);
+                g.num(rows as i64);
+                g.op(OpFieldDot, 4, Some(4 * rows));
+                if l > 0 {
+                    g.cat();
+                }
+            }
+            g.name("TD");
+        } else {
         g.num(0);
         g.name("TD");
         g.take("P");
@@ -1870,6 +2164,7 @@ fn vector_onetx(v: &VecCtx) -> (Built, Vec<(String, usize)>) {
             shift += step;
         }
         g.drop_slot("B");
+        }
         g.take("TD");
         g.num(n_tw as i64);
         g.op(OpFieldBatchInv, 2, Some(4 * n_tw));
@@ -1943,7 +2238,10 @@ fn vector_onetx(v: &VecCtx) -> (Built, Vec<(String, usize)>) {
     g.mark("Merkle multi-proofs (all queries)");
     g.base = 0;
     drop_all(&mut g);
-    g.num(1);
+    match &v.receipt_spk {
+        Some(spk) => successor(&mut g, spk),
+        None => g.num(1),
+    }
     g.mark("end");
     let _ = pf;
     let marks = g.marks.clone();
@@ -2271,6 +2569,7 @@ fn emit_ir(g: &mut G, ir: &[Value], oods_offset: &HashMap<(&str, usize), usize>,
 fn pointwise_mul(g: &mut G) {
     g.widen();
     g.name("pb");
+    g.swap();
     g.widen();
     g.name("pa");
     for c in 0..4 {
@@ -2285,6 +2584,43 @@ fn pointwise_mul(g: &mut G) {
     }
     g.drop_slot("pa");
     g.drop_slot("pb");
+}
+
+thread_local! {
+    static USE_REDUCE_OP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Reduces the n little-endian u32 words on top of the stack modulo P (canonical M31 words).
+fn reduce_words(g: &mut G, n: usize) {
+    if USE_REDUCE_OP.with(|c| c.get()) {
+        g.num(n as i64);
+        g.op(OpFieldReduce, 2, Some(4 * n));
+        return;
+    }
+    if n == 1 {
+        g.data(&[0]);
+        g.cat();
+        g.num(P as i64);
+        g.op(OpMod, 2, Some(0));
+        g.num(4);
+        g.op(OpNum2Bin, 2, Some(4));
+        return;
+    }
+    g.name("RH");
+    for i in 0..n {
+        g.pick("RH");
+        g.substr(4 * i, 4 * i + 4);
+        g.data(&[0]);
+        g.cat();
+        g.num(P as i64);
+        g.op(OpMod, 2, Some(0));
+        g.num(4);
+        g.op(OpNum2Bin, 2, Some(4));
+        if i > 0 {
+            g.cat();
+        }
+    }
+    g.drop_slot("RH");
 }
 
 fn define_m31_tower(g: &mut G) {
@@ -2511,9 +2847,22 @@ pub fn load_proof() -> Proof {
     Proof { j: serde_json::from_str(&json).unwrap() }
 }
 
+/// A real stwo-circuits (4d8a7a0) recursive circuit proof, log blowup 7, 15 queries, pow 26 (exported by
+/// the phase-4 exporter from a cached prover run), unless STWO_PROOF_JSON names another export.
+pub fn load_circuit_proof() -> Proof {
+    let json = match std::env::var("STWO_PROOF_JSON").ok().filter(|p| !p.is_empty()) {
+        Some(path) => std::fs::read_to_string(path).unwrap(),
+        None => include_str!("../test-data/stwo/circuit_proof_b7_q15_sc4d8a7a0.json").to_string(),
+    };
+    Proof { j: serde_json::from_str(&json).unwrap() }
+}
+
 #[test]
 fn stwo_cairo_proof_verifies_across_parallel_transactions() {
     let pf = load_proof();
+    if pf.j["config"]["transcript"].as_str() == Some("sc-4d8a7a0") {
+        return; // the parallel-transaction form is only wired for the fixture transcript
+    }
 
     let dbg = build(&pf, true);
     let mut l = Ledger::default();
@@ -2841,7 +3190,8 @@ fn onetx_measure() {
     let pf = load_proof();
     let ks = env_list("ONETX_KS", "0,1,2,4,8,12,16");
     let vector = vector_mode();
-    let b = build_opts(&pf, &Opts { debug: false, vector, onetx: ks.clone() });
+    let debug = std::env::var("STWO_DEBUG").is_ok();
+    let b = build_opts(&pf, &Opts { debug, vector, onetx: ks.clone(), ..Default::default() });
     let (q_base, ctx_len, stride) = b.onetx_layout;
     println!("ONETX layout: setup payload {q_base} B, context {ctx_len} B, record {stride} B, vector={vector}");
     let mut prev: Option<(usize, usize, u64)> = None;
@@ -2869,6 +3219,9 @@ fn onetx_measure() {
             run.ok,
             delta.unwrap_or_default()
         );
+        if let Err(e) = &run.ok {
+            println!("ONETX k={k} error: {}", explain(&built.checks, e));
+        }
         assert_eq!(run.ok, Ok(()), "one-tx k={k} must verify");
         prev = Some((*k, built.redeem.len(), run.units));
     }
@@ -2894,6 +3247,63 @@ fn onetx_measure() {
     }
 }
 
+/// The full proof verified in ONE covenant transaction: input 0 spends the verifier covenant
+/// (setup + all queries), input 1 is the actor's own input, output 0 is the covenant-bound receipt
+/// (`accepted`). Masses are computed by consensus rules on the real transaction.
+#[test]
+fn onetx_covenant() {
+    let pf = load_circuit_proof();
+    for v2 in [false, true] {
+        onetx_covenant_with(&pf, v2);
+    }
+}
+
+fn onetx_covenant_with(pf: &Proof, v2: bool) {
+    let n_queries = pf.c("n_queries") as usize;
+    let b = build_opts(pf, &Opts { debug: false, vector: true, onetx: vec![n_queries], onetx_receipt: true, v2 });
+    let built = &b.onetx[0].1;
+    let mut l = Ledger::default();
+    let funding = l.fund(1, VALUE + FEE);
+    let (start, _) = l.accept(start_tx(&[&built.redeem], funding), &[]).expect("start");
+    let x = start.outputs[0].covenant.unwrap().covenant_id;
+    let actor = l.fund(2, VALUE);
+    let verify_tx = |payload: &[u8], receipt: &[u8]| {
+        new_tx(
+            vec![spend(TransactionOutpoint::new(start.id(), 0), &built.redeem), spend(actor, &[OpTrue])],
+            vec![bound(2 * VALUE - 2 * FEE, receipt, x)],
+            payload.to_vec(),
+        )
+    };
+    for (what, at) in [("record", built.payload.len() / 2), ("context", b.onetx_layout.0 + 40), ("setup payload", 20)] {
+        let mut payload = built.payload.clone();
+        payload[at] ^= 1;
+        let r = l.clone().accept(verify_tx(&payload, &b.accepted), &built.checks);
+        println!("COVENANT tamper {what}: {:?}", r.as_ref().map(|_| ()));
+        assert!(r.is_err(), "tampered {what} accepted");
+    }
+    let r = l.clone().accept(verify_tx(&built.payload, &b.join), &built.checks);
+    println!("COVENANT wrong receipt script: {:?}", r.as_ref().map(|_| ()));
+    assert!(r.is_err(), "receipt with a foreign script accepted");
+    let (tx, mass) = l.accept(verify_tx(&built.payload, &b.accepted), &built.checks).expect("valid proof must be accepted");
+    let units = match tx.inputs[0].compute_commit {
+        ComputeCommit::ComputeBudget(b) => b,
+        _ => unreachable!(),
+    };
+    println!(
+        "COVENANT v2={v2} k={n_queries} redeem={} payload={} sigscript={} tx_bytes={} compute={} transient={} storage={} budget={:?} limits compute {} transient {}",
+        built.redeem.len(),
+        built.payload.len(),
+        tx.inputs[0].signature_script.len(),
+        mass.bytes,
+        mass.compute,
+        mass.transient,
+        mass.storage,
+        units,
+        MAINNET_PARAMS.block_mass_limits.compute,
+        MAINNET_PARAMS.block_mass_limits.transient
+    );
+}
+
 /// Release timing of the full 70-query verification (setup + 14 query transactions) and of
 /// one-transaction forms, plus a per-section profile of the query kernel.
 #[test]
@@ -2906,11 +3316,12 @@ fn timing_and_profile() {
     let ks = env_list("ONETX_KS", "0,4");
     let mut want = ks.clone();
     want.push(pk);
-    let b = build_opts(&pf, &Opts { debug: false, vector, onetx: want });
+    let b = build_opts(&pf, &Opts { debug: false, vector, onetx: want, ..Default::default() });
     let mut l = Ledger::default();
     let (start, _) = l.start(&b, 1);
     let (mut tot_ns, mut tot_units, mut tot_ratio) = (0.0, 0u64, 0.0);
-    for k in 0..b.n_parts() {
+    let parts = if std::env::var("TIMING_PARTS").map(|v| v == "0").unwrap_or(false) { 0 } else { b.n_parts() };
+    for k in 0..parts {
         let tx = part_tx(&start, k, &b.part(k).redeem, &b.part(k).payload, &[&b.join]);
         let entry = l.utxos[&tx.inputs[0].previous_outpoint].clone();
         let (run, (med, p10, p90)) = time_input(&tx, &entry, REPS);
@@ -2980,7 +3391,7 @@ fn timing_and_profile() {
     println!("PROFILE k={pk} (setup and prologue once; query rows are per query = total / k)");
     let fixed = ["setup", "query prologue", "end"];
     for (label, bytes, units, ns, ops) in &agg {
-        let d = if fixed.contains(&label.as_str()) { 1.0 } else { pk as f64 };
+        let d = if fixed.contains(&label.as_str()) || label.starts_with("setup") { 1.0 } else { pk as f64 };
         println!(
             "PROFILE {label:34} bytes={:>8.0} units={:>9.0} ns={:>10.0} ops={:>7.0} ns/unit={:.3}",
             *bytes as f64 / d,

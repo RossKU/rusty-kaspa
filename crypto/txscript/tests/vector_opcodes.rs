@@ -195,6 +195,224 @@ fn vector_opcodes_reject_bad_operands() {
     assert_eq!(run(&s), Ok(()));
 }
 
+// ---------------- OpFieldReduce / OpFieldBitProduct ----------------
+
+/// Scalar reduction of one 4-byte little-endian word: make it a positive script number, mod P, 4 bytes.
+fn scalar_reduce_word(s: &mut Vec<u8>) {
+    data(s, &[0]);
+    s.push(OpCat);
+    num(s, P as i64);
+    s.push(OpMod);
+    num(s, 4);
+    s.push(OpNum2Bin);
+}
+
+#[test]
+fn reduce_in_script_matches_scalar_path_and_charges_before_work() {
+    use kaspa_txscript::field_prices::{VEC_FIXED, VEC_PER_BASE_MUL, VEC_PER_ELEMENT};
+    let mut rng = StdRng::seed_from_u64(11);
+    let mut digests: Vec<Vec<u8>> = (0..20).map(|_| (0..32).map(|_| rng.r#gen()).collect()).collect();
+    // Edge words: P, 2P, 2^32 - 1, 0, P - 1, 2^31.
+    digests.push([P, 2 * P, u32::MAX, 0, P - 1, 1 << 31, 1, P + 1].iter().flat_map(|w| w.to_le_bytes()).collect());
+    for d in &digests {
+        let want: Vec<u8> = d.chunks(4).flat_map(|c| (u32::from_le_bytes(c.try_into().unwrap()) % P).to_le_bytes()).collect();
+        // Opcode path.
+        let mut sc = vec![];
+        define_m31(&mut sc);
+        data(&mut sc, d);
+        num(&mut sc, 8);
+        sc.push(OpFieldReduce);
+        // Scalar path on the same digest.
+        for i in 0..8 {
+            data(&mut sc, d);
+            num(&mut sc, 4 * i);
+            num(&mut sc, 4 * i + 4);
+            sc.push(OpSubstr);
+            scalar_reduce_word(&mut sc);
+            if i > 0 {
+                sc.push(OpCat);
+            }
+        }
+        sc.push(OpOver);
+        sc.push(OpEqualVerify);
+        data(&mut sc, &want);
+        sc.push(OpEqual);
+        assert_eq!(run(&sc), Ok(()), "digest {d:02x?}");
+    }
+    // Charge: fixed + 8 elements of one base word each, taken before any work.
+    let mut sc = vec![];
+    define_m31(&mut sc);
+    data(&mut sc, &digests[0]);
+    num(&mut sc, 8);
+    sc.push(OpFieldReduce);
+    sc.push(OpDrop);
+    sc.push(OpTrue);
+    let charge = VEC_FIXED + 8 * (VEC_PER_ELEMENT + VEC_PER_BASE_MUL);
+    let (r, used) = run_limit(&sc, u64::MAX);
+    assert_eq!(r, Ok(()));
+    let define = 20 * 30;
+    assert_eq!(used, define + charge + 32);
+    let (r, used_at_fail) = run_limit(&sc, define + charge - 1);
+    assert!(matches!(r, Err(TxScriptError::ExceededCommittedScriptUnits { .. })), "{r:?}");
+    assert_eq!(used_at_fail, define);
+}
+
+#[test]
+fn bit_product_in_script_matches_scalar_walk_and_charges_before_work() {
+    let mut rng = StdRng::seed_from_u64(12);
+    let rc = |rng: &mut StdRng| -> [u32; 2] { [rng.gen_range(0..P), rng.gen_range(0..P)] };
+    let ec = |c: [u32; 2]| [e4(c[0]), e4(c[1])].concat();
+    for (n, m, lo) in [(1usize, 1usize, 0u32), (26, 1, 1), (23, 3, 4), (7, 4, 20), (40, 2, 23)] {
+        let init: Vec<[u32; 2]> = (0..m).map(|_| rc(&mut rng)).collect();
+        let bases: Vec<[u32; 2]> = (0..n * m).map(|_| rc(&mut rng)).collect();
+        for q in [0u64, (1u64 << (lo as usize + n)) - 1, rng.r#gen::<u64>() & ((1u64 << (lo as usize + n)) - 1)] {
+            let mut sc = vec![];
+            define_m31(&mut sc);
+            data(&mut sc, &init.iter().flat_map(|c| ec(*c)).collect::<Vec<_>>());
+            data(&mut sc, &bases.iter().flat_map(|c| ec(*c)).collect::<Vec<_>>());
+            num(&mut sc, q as i64);
+            num(&mut sc, lo as i64);
+            num(&mut sc, n as i64);
+            num(&mut sc, m as i64);
+            sc.push(OpFieldBitProduct);
+            // Scalar walk: per row, conditional multiplications driven by the bits of q.
+            let mut native = vec![];
+            for r in 0..m {
+                data(&mut sc, &ec(init[r]));
+                let mut acc = init[r];
+                for i in 0..n {
+                    num(&mut sc, q as i64);
+                    num(&mut sc, 1i64 << (lo as usize + i));
+                    sc.push(OpDiv);
+                    num(&mut sc, 2);
+                    sc.push(OpMod);
+                    sc.push(OpIf);
+                    data(&mut sc, &ec(bases[r * n + i]));
+                    sc.push(OpFieldMul);
+                    sc.push(OpEndIf);
+                    if (q >> (lo as usize + i)) & 1 == 1 {
+                        acc = cmul(acc, bases[r * n + i]);
+                    }
+                }
+                if r > 0 {
+                    sc.push(OpCat);
+                }
+                native.extend(ec(acc));
+            }
+            sc.push(OpOver);
+            sc.push(OpEqualVerify);
+            data(&mut sc, &native);
+            sc.push(OpEqual);
+            assert_eq!(run(&sc), Ok(()), "n {n} m {m} lo {lo} q {q:#x}");
+        }
+    }
+    // The price is data independent (every bit counted) and charged before work.
+    let script = |q: i64| {
+        let mut sc = vec![];
+        define_m31(&mut sc);
+        data(&mut sc, &ec([3, 4]));
+        data(&mut sc, &(0..26).flat_map(|i| ec([i + 5, i + 9])).collect::<Vec<_>>());
+        num(&mut sc, q);
+        num(&mut sc, 1);
+        num(&mut sc, 26);
+        num(&mut sc, 1);
+        sc.push(OpFieldBitProduct);
+        sc.push(OpDrop);
+        sc.push(OpTrue);
+        sc
+    };
+    let (r0, u0) = run_limit(&script(0), u64::MAX);
+    let (r1, u1) = run_limit(&script((1 << 27) - 2), u64::MAX);
+    assert_eq!((r0, r1), (Ok(()), Ok(())));
+    assert_eq!(u0, u1, "price does not depend on the selector");
+    let define = 20 * 30;
+    let charge = u0 - define - 8;
+    let (r, used_at_fail) = run_limit(&script((1 << 27) - 2), define + charge - 1);
+    assert!(matches!(r, Err(TxScriptError::ExceededCommittedScriptUnits { .. })), "{r:?}");
+    assert_eq!(used_at_fail, define);
+}
+
+#[test]
+fn reduce_and_bit_product_reject_bad_operands() {
+    let script = |body: &dyn Fn(&mut Vec<u8>)| {
+        let mut s = vec![];
+        define_m31(&mut s);
+        body(&mut s);
+        s.push(OpDrop);
+        s.push(OpTrue);
+        s
+    };
+    // Reduce: count zero / negative / not dividing the length; chunks above 64 bytes; empty input.
+    for (len, n) in [(32usize, 0i64), (32, -1), (32, 3), (130, 2), (0, 1)] {
+        let s = script(&|s| {
+            data(s, &vec![7u8; len]);
+            num(s, n);
+            s.push(OpFieldReduce);
+        });
+        assert!(run(&s).is_err(), "reduce len {len} n {n}");
+    }
+    let ok = script(&|s| {
+        data(s, &[7u8; 128]);
+        num(s, 2);
+        s.push(OpFieldReduce);
+    });
+    assert_eq!(run(&ok), Ok(()), "64-byte chunks are allowed");
+    // Without a field definition.
+    let mut s = vec![];
+    data(&mut s, &[1u8; 8]);
+    num(&mut s, 2);
+    s.push(OpFieldReduce);
+    assert!(run(&s).is_err());
+    // A binary base field cannot reduce.
+    let mut s = vec![];
+    data(&mut s, &[2]);
+    data(&mut s, &[8, 0x1b]);
+    s.push(OpFieldDefine);
+    data(&mut s, &[1u8; 8]);
+    num(&mut s, 2);
+    s.push(OpFieldReduce);
+    s.push(OpDrop);
+    s.push(OpTrue);
+    assert!(run(&s).is_err(), "binary base");
+    // BitProduct: bad selector, offset, counts, lengths, non-canonical elements.
+    let c = |a: u32, b: u32| [e4(a), e4(b)].concat();
+    let bases = [c(2, 3), c(4, 5), c(6, 7)].concat();
+    for (init, bases, q, lo, n, m, why) in [
+        (c(1, 1), bases.clone(), -1i64, 0i64, 3i64, 1i64, "negative selector"),
+        (c(1, 1), bases.clone(), 8, 0, 3, 1, "selector wider than lo + n bits"),
+        (c(1, 1), bases.clone(), 0, 63, 3, 1, "offset >= 63"),
+        (c(1, 1), bases.clone(), 0, 61, 3, 1, "lo + n > 63"),
+        (c(1, 1), bases.clone(), 0, -1, 3, 1, "negative offset"),
+        (c(1, 1), bases.clone(), 0, 0, 0, 1, "n = 0"),
+        (c(1, 1), bases.clone(), 0, 0, 3, 0, "m = 0"),
+        (c(1, 1), bases.clone(), 0, 0, 4, 1, "bases length"),
+        (c(1, 1), bases[..20].to_vec(), 0, 0, 3, 1, "ragged bases"),
+        (c(P, 1), bases.clone(), 0, 0, 3, 1, "non-canonical init"),
+        (vec![], bases.clone(), 0, 0, 3, 1, "empty init"),
+    ] {
+        let s = script(&|s| {
+            data(s, &init);
+            data(s, &bases);
+            num(s, q);
+            num(s, lo);
+            num(s, n);
+            num(s, m);
+            s.push(OpFieldBitProduct);
+        });
+        assert!(run(&s).is_err(), "{why}");
+    }
+    let ok = script(&|s| {
+        data(s, &c(1, 1));
+        data(s, &bases);
+        num(s, 7);
+        num(s, 0);
+        num(s, 3);
+        num(s, 1);
+        s.push(OpFieldBitProduct);
+    });
+    assert_eq!(run(&ok), Ok(()));
+}
+
 // ---------------- Merkle multi-proofs ----------------
 
 fn h(parts: &[&[u8]]) -> Vec<u8> {

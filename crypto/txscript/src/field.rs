@@ -8,7 +8,7 @@ const DEFINE_UNITS_PER_BYTE: u64 = 20;
 /// arithmetic, where `base_muls` is the number of base-field multiplications of one element step at its
 /// tower level (QM31 x QM31 = 25, QM31 x M31 = 4) and `mul_price` the scalar base multiplication price
 /// (80 for moduli <= 2^32), so wider bases pay proportionally. Constants: see phase2 REPORT (task 1).
-pub const VEC_FIXED: u64 = 2400;
+pub const VEC_FIXED: u64 = 2900;
 pub const VEC_PER_ELEMENT: u64 = 10;
 pub const VEC_PER_BASE_MUL: u64 = 44;
 
@@ -24,7 +24,14 @@ pub enum VecOp {
     Horner,
     /// lens = [values, twiddles, alpha, expected], counts = []
     Fold,
+    /// lens = [bytes], counts = [n]: n equal little-endian chunks reduced modulo the base modulus.
+    Reduce,
+    /// lens = [init, bases], counts = [n, m]: m rows, each init_r times the selected bases of row r.
+    BitProduct,
 }
+
+/// Largest chunk (bytes) one OpFieldReduce element may read.
+pub const REDUCE_MAX_CHUNK: usize = 64;
 
 #[derive(Clone, Copy)]
 pub enum FieldOp {
@@ -119,6 +126,24 @@ impl Field {
         }
     }
 
+    /// `n` canonical base elements from `n` equal little-endian chunks of `bytes`, each reduced modulo
+    /// the base modulus (hash-to-field). Not defined for a binary (packed) base.
+    pub fn reduce(&self, bytes: &[u8], n: usize) -> Result<Vec<u8>, TxScriptError> {
+        match &self.0 {
+            Inner::Small(t) => t.reduce(bytes, n),
+            Inner::Big(t) => t.reduce(bytes, n),
+        }
+    }
+
+    /// `m` results: `init[r] * prod_{i < n, bit (lo + i) of q set} bases[r * n + i]` (a selected product,
+    /// e.g. a domain point from an index with precomputed generator powers).
+    pub fn bit_product(&self, init: &[u8], bases: &[u8], q: u64, lo: u32, n: usize, m: usize) -> Result<Vec<u8>, TxScriptError> {
+        match &self.0 {
+            Inner::Small(t) => t.bit_product(init, bases, q, lo, n, m),
+            Inner::Big(t) => t.bit_product(init, bases, q, lo, n, m),
+        }
+    }
+
     /// One FRI-style fold of `values` (2^s elements of the width of `expected`), after checking
     /// `values[pos] == expected`. Round r folds pairs (e, o) to (e + o) + alpha^(2^r) * (e - o) * t,
     /// with the twiddles of all rounds concatenated (2^(s-1) + ... + 1 = 2^s - 1 elements).
@@ -145,6 +170,8 @@ trait Base {
     fn sub(&self, a: &Self::E, b: &Self::E) -> Self::E;
     fn mul(&self, a: &Self::E, b: &Self::E) -> Self::E;
     fn inv(&self, a: &Self::E) -> Option<Self::E>;
+    /// A little-endian integer of at most REDUCE_MAX_CHUNK bytes, reduced modulo the modulus.
+    fn reduce(&self, bytes: &[u8]) -> Self::E;
 }
 
 /// Word-sized modulus with a precomputed Barrett constant (moduli <= 2^32 avoid a hardware division).
@@ -179,6 +206,10 @@ impl Base for SmallP {
         }
     }
     fn decode(&self, bytes: &[u8]) -> Option<u64> {
+        if let Ok(b4) = <[u8; 4]>::try_from(bytes) {
+            let v = u32::from_le_bytes(b4) as u64;
+            return (v < self.p).then_some(v);
+        }
         let mut buf = [0u8; 8];
         buf[..bytes.len()].copy_from_slice(bytes);
         let v = u64::from_le_bytes(buf);
@@ -220,6 +251,15 @@ impl Base for SmallP {
         }
         (r0 == 1).then(|| t0.rem_euclid(self.p as i128) as u64)
     }
+    fn reduce(&self, bytes: &[u8]) -> u64 {
+        if bytes.len() <= 16 {
+            let mut buf = [0u8; 16];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            (u128::from_le_bytes(buf) % self.p as u128) as u64
+        } else {
+            u64::try_from(BigUint::from_bytes_le(bytes) % self.p).unwrap()
+        }
+    }
 }
 
 impl Base for BigUint {
@@ -257,6 +297,9 @@ impl Base for BigUint {
     }
     fn inv(&self, a: &BigUint) -> Option<BigUint> {
         a.modinv(self)
+    }
+    fn reduce(&self, bytes: &[u8]) -> BigUint {
+        BigUint::from_bytes_le(bytes) % self
     }
 }
 
@@ -516,6 +559,20 @@ impl<B: Base> Tower<B> {
                 let rounds = n.trailing_zeros() as u64;
                 elems(n - 1, self.elem_units(per)).saturating_add(rounds.saturating_mul(self.elem_units(self.mul_count(ta))))
             }
+            VecOp::Reduce => {
+                let n = counts[0];
+                let chunk = self.reduce_chunk(lens[0], n)?;
+                // One base multiplication's worth of work per base-width word of the chunk.
+                elems(n, self.elem_units(chunk.div_ceil(self.base.width()) as u64))
+            }
+            VecOp::BitProduct => {
+                let (n, m) = (counts[0], counts[1]);
+                let (ti, _) = self.shape(lens[0], m)?;
+                let (tb, _) = self.shape(lens[1], n.checked_mul(m).ok_or(TxScriptError::InvalidState("bit product size".into()))?)?;
+                let t = ti.max(tb);
+                // Charged as if every selector bit were set (data-independent price).
+                elems(n.saturating_mul(m), self.elem_units(self.mixed_count(t, tb)))
+            }
         };
         Ok(VEC_FIXED.saturating_add(body))
     }
@@ -580,6 +637,14 @@ impl<B: Base> Tower<B> {
         let (tb, db, bv) = self.decode_flat(b, n)?;
         let (t, d) = if ta >= tb { (ta, da) } else { (tb, db) };
         let zero = self.base.zero();
+        if ta == 0 && tb == 0 && !self.base.packed() {
+            // Base-field matrix-vector product: no tower arithmetic needed.
+            let out: Vec<B::E> = av
+                .chunks(n)
+                .map(|row| row.iter().zip(&bv).fold(zero.clone(), |acc, (x, y)| self.base.add(&acc, &self.base.mul(x, y))))
+                .collect();
+            return Ok(self.encode_flat(&out, 1));
+        }
         let mut out = vec![zero.clone(); d * m];
         let mut prod = vec![zero.clone(); d];
         let mut scratch = vec![zero; 4 * d];
@@ -650,6 +715,52 @@ impl<B: Base> Tower<B> {
             self.add_into(&mut acc[..dc], &cv[i * dc..(i + 1) * dc]);
         }
         Ok(self.encode_flat(&acc, d))
+    }
+
+    fn reduce_chunk(&self, len: usize, n: usize) -> Result<usize, TxScriptError> {
+        if self.base.packed() {
+            return fail("reduce needs a non-binary base field");
+        }
+        if n == 0 || len % n != 0 || len / n == 0 || len / n > REDUCE_MAX_CHUNK {
+            return fail("reduce needs n equal chunks of 1..=64 bytes");
+        }
+        if n.saturating_mul(self.base.width()) > crate::MAX_SCRIPT_ELEMENT_SIZE {
+            return fail("reduce output exceeds the element size limit");
+        }
+        Ok(len / n)
+    }
+
+    fn reduce(&self, bytes: &[u8], n: usize) -> Result<Vec<u8>, TxScriptError> {
+        let chunk = self.reduce_chunk(bytes.len(), n)?;
+        let mut out = Vec::with_capacity(n.saturating_mul(self.base.width()));
+        for c in bytes.chunks(chunk) {
+            self.base.encode(&self.base.reduce(c), &mut out);
+        }
+        Ok(out)
+    }
+
+    fn bit_product(&self, init: &[u8], bases: &[u8], q: u64, lo: u32, n: usize, m: usize) -> Result<Vec<u8>, TxScriptError> {
+        if n == 0 || m == 0 || lo as usize + n > 63 || q >> (lo as usize + n) != 0 {
+            return fail("bit product needs 1 <= n, lo + n <= 63 and q < 2^(lo + n)");
+        }
+        let (ti, di, iv) = self.decode_flat(init, m)?;
+        let (tb, db, bv) = self.decode_flat(bases, n.checked_mul(m).ok_or(TxScriptError::InvalidState("bit product size".into()))?)?;
+        let (t, d) = if ti >= tb { (ti, di) } else { (tb, self.degree(tb)) };
+        let zero = self.base.zero();
+        let mut out = vec![zero.clone(); d * m];
+        let mut tmp = vec![zero.clone(); d];
+        let mut scratch = vec![zero; 4 * d];
+        for r in 0..m {
+            let acc = &mut out[r * d..(r + 1) * d];
+            acc[..di].clone_from_slice(&iv[r * di..(r + 1) * di]);
+            for i in 0..n {
+                if (q >> (lo as usize + i)) & 1 == 1 {
+                    self.mul_mixed((t, acc), (tb, &bv[(r * n + i) * db..(r * n + i + 1) * db]), &mut tmp, &mut scratch);
+                    acc.clone_from_slice(&tmp);
+                }
+            }
+        }
+        Ok(self.encode_flat(&out, d))
     }
 
     fn fold(&self, values: &[u8], twiddles: &[u8], alpha: &[u8], expected: &[u8], pos: usize) -> Result<Vec<u8>, TxScriptError> {
@@ -877,6 +988,78 @@ mod tests {
     }
 
     #[test]
+    fn reduce_matches_big_integer_modulo() {
+        let mut rng = StdRng::seed_from_u64(77);
+        for tf in test_fields() {
+            let (f, p) = (&tf.f, &tf.p);
+            if *p == BigUint::from(2u8) {
+                assert!(f.reduce(&[1, 2, 3, 4], 1).is_err(), "binary base");
+                continue;
+            }
+            let w = width_of(p);
+            for (n, chunk) in [(1usize, 1usize), (8, 4), (3, 16), (2, 32), (5, 64), (1, 33)] {
+                let bytes: Vec<u8> = (0..n * chunk).map(|_| rng.r#gen()).collect();
+                let got = f.reduce(&bytes, n).unwrap();
+                let want: Vec<u8> = bytes.chunks(chunk).flat_map(|c| limb(&(BigUint::from_bytes_le(c) % p), w)).collect();
+                assert_eq!(got, want, "reduce p {p} n {n} chunk {chunk}");
+            }
+            // All-ones chunks exercise the largest inputs.
+            let got = f.reduce(&[0xff; 64], 1).unwrap();
+            assert_eq!(got, limb(&(BigUint::from_bytes_le(&[0xff; 64]) % p), w));
+            assert!(f.reduce(&[0u8; 12], 0).is_err(), "n = 0");
+            assert!(f.reduce(&[0u8; 12], 5).is_err(), "uneven chunks");
+            assert!(f.reduce(&[0u8; 130], 2).is_err(), "65-byte chunks");
+            assert!(f.reduce(&[], 1).is_err(), "empty");
+            assert!(f.vec_units(VecOp::Reduce, &[130], &[2]).is_err());
+        }
+    }
+
+    #[test]
+    fn bit_product_matches_chained_multiplication() {
+        let mut rng = StdRng::seed_from_u64(99);
+        for tf in test_fields() {
+            let (f, p) = (&tf.f, &tf.p);
+            for &di in &tf.degrees {
+                for &db in &tf.degrees {
+                    for (n, m, lo) in [(1usize, 1usize, 0u32), (5, 1, 3), (7, 3, 0), (12, 2, 20)] {
+                        let init: Vec<Vec<u8>> = (0..m).map(|_| random_element(&mut rng, p, di)).collect();
+                        let bases: Vec<Vec<u8>> = (0..n * m).map(|_| random_element(&mut rng, p, db)).collect();
+                        let q: u64 = rng.r#gen::<u64>() & ((1u64 << (lo as usize + n)) - 1);
+                        let got = f.bit_product(&init.concat(), &bases.concat(), q, lo, n, m).unwrap();
+                        let w = init[0].len().max(bases[0].len());
+                        let want: Vec<u8> = (0..m)
+                            .flat_map(|r| {
+                                // Lift init to the wider type with a zero of that width, then multiply in the selected bases.
+                                let mut acc = f.apply(FieldOp::Add, &init[r], &vec![0u8; w]).unwrap();
+                                for i in 0..n {
+                                    if (q >> (lo as usize + i)) & 1 == 1 {
+                                        acc = f.apply(FieldOp::Mul, &acc, &bases[r * n + i]).unwrap();
+                                    }
+                                }
+                                acc
+                            })
+                            .collect();
+                        assert_eq!(got, want, "bit product p {p} di {di} db {db} n {n} m {m} lo {lo} q {q:#x}");
+                    }
+                }
+            }
+        }
+        let f = m31_tower();
+        let c = |s: u32| enc(&[s, s + 1]);
+        let (init, bases) = (c(1), [c(2), c(3), c(4)].concat());
+        assert!(f.bit_product(&init, &bases, 0b111, 0, 3, 1).is_ok());
+        assert_eq!(f.bit_product(&init, &bases, 0, 0, 3, 1).unwrap(), init, "no bit set");
+        assert!(f.bit_product(&init, &bases, 0b1000, 0, 3, 1).is_err(), "selector wider than n bits");
+        assert!(f.bit_product(&init, &bases, 0, 0, 0, 1).is_err(), "n = 0");
+        assert!(f.bit_product(&init, &bases, 0, 0, 3, 0).is_err(), "m = 0");
+        assert!(f.bit_product(&init, &bases, 0, 61, 3, 1).is_err(), "lo + n > 63");
+        assert!(f.bit_product(&init, &bases[..20], 0, 0, 3, 1).is_err(), "bases length");
+        assert!(f.bit_product(&init, &bases, 0, 0, 3, 5).is_err(), "rows do not fit");
+        assert!(f.bit_product(&enc(&[P, 0]), &bases, 0, 0, 3, 1).is_err(), "non-canonical init");
+        assert!(f.vec_units(VecOp::BitProduct, &[8, 24], &[3, 0]).is_err());
+    }
+
+    #[test]
     fn vector_units_follow_the_formula() {
         let f = m31_tower();
         let e = |base_muls: u64| VEC_PER_ELEMENT + VEC_PER_BASE_MUL * base_muls;
@@ -886,6 +1069,14 @@ mod tests {
         let inv = f.units(FieldOp::Inv, 16).unwrap();
         assert_eq!(f.vec_units(VecOp::BatchInv, &[16 * 13], &[13]).unwrap(), VEC_FIXED + 13 * e(75) + inv);
         assert_eq!(f.vec_units(VecOp::Fold, &[32, 4, 16, 16], &[]).unwrap(), VEC_FIXED + e(4 + 25) + e(25));
+        // Reduce: one base multiplication per base-width word of each chunk.
+        assert_eq!(f.vec_units(VecOp::Reduce, &[32], &[8]).unwrap(), VEC_FIXED + 8 * e(1));
+        assert_eq!(f.vec_units(VecOp::Reduce, &[64], &[2]).unwrap(), VEC_FIXED + 2 * e(8));
+        // BitProduct: priced as if every selector bit were set, at the per-element price of a dot of the same types.
+        let cm = f.vec_units(VecOp::Dot, &[8, 8], &[1, 1]).unwrap() - VEC_FIXED;
+        assert_eq!(f.vec_units(VecOp::BitProduct, &[8 * 2, 8 * 2 * 26], &[26, 2]).unwrap(), VEC_FIXED + 52 * cm);
+        let qc = f.vec_units(VecOp::Dot, &[16, 8], &[1, 1]).unwrap() - VEC_FIXED;
+        assert_eq!(f.vec_units(VecOp::BitProduct, &[16, 8 * 5], &[5, 1]).unwrap(), VEC_FIXED + 5 * qc);
     }
 
 

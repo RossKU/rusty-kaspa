@@ -148,8 +148,11 @@ fn vec_count(n: i64) -> Result<usize, TxScriptError> {
 }
 
 pub const MERKLE_MULTI_FIXED_UNITS: u64 = 5000;
+/// OpMerkleMulti: per hash invocation (leaf or node), on top of the hash's per-block chain price.
+/// Phase-4 recalibration: per-hash overhead measured at ~0.6x of one 64-byte block.
+pub const MERKLE_MULTI_PER_HASH_UNITS: u64 = 700;
 /// OpGather: fixed + per selected element (the result bytes are also charged as pushed bytes).
-pub const GATHER_FIXED_UNITS: u64 = 500;
+pub const GATHER_FIXED_UNITS: u64 = 1300;
 pub const GATHER_PER_ELEMENT_UNITS: u64 = 5;
 
 /// Hash-count plan of a multi-leaf Merkle opening; returns (unique leaves, node hashes, siblings).
@@ -216,8 +219,8 @@ fn merkle_multi<T: VerifiableTransaction, Reused: SigHashReusedValues>(vm: &mut 
         return fail(format!("{} sibling bytes, the openings need {}", siblings.len(), n_siblings * 32));
     }
     let units = MERKLE_MULTI_FIXED_UNITS
-        .saturating_add(hash.chain_step_units(leaf_len).saturating_mul(n_leaves as u64))
-        .saturating_add(hash.chain_step_units(64).saturating_mul(n_nodes as u64));
+        .saturating_add(hash.chain_step_units(leaf_len).saturating_add(MERKLE_MULTI_PER_HASH_UNITS).saturating_mul(n_leaves as u64))
+        .saturating_add(hash.chain_step_units(64).saturating_add(MERKLE_MULTI_PER_HASH_UNITS).saturating_mul(n_nodes as u64));
     vm.consume_script_units(ScriptUnits(units))?;
 
     let mut level: Vec<(u64, Vec<u8>)> = Vec::with_capacity(n_leaves);
@@ -1828,8 +1831,35 @@ opcode_list! {
         }
         vm.dstack.push(out.into())
     }
-    opcode OpUnknown233<0xe9, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
-    opcode OpUnknown234<0xea, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
+    // `bytes n` -> n canonical base elements: n equal little-endian chunks (1..=64 bytes each) of
+    // `bytes`, each reduced modulo the base modulus (hash-to-field for Fiat-Shamir transcripts).
+    opcode OpFieldReduce<0xe9, 1>(self, vm) {
+        let [n]: [i64; 1] = vm.dstack.pop_items()?;
+        let [bytes] = vm.dstack.pop_raw()?;
+        let n = vec_count(n)?;
+        with_field(vm, |vm, field| {
+            vm.consume_script_units(ScriptUnits(field.vec_units(VecOp::Reduce, &[bytes.len()], &[n])?))?;
+            let out = field.reduce(&bytes, n)?;
+            vm.dstack.push(out.into())
+        })
+    }
+    // `init bases q lo n m` -> m results, init[r] * prod of bases[r*n + i] over the set bits
+    // lo + i (i < n) of the integer q. Priced as if all n bits were set.
+    opcode OpFieldBitProduct<0xea, 1>(self, vm) {
+        let [q, lo, n, m]: [i64; 4] = vm.dstack.pop_items()?;
+        let [init, bases] = vm.dstack.pop_raw()?;
+        let (n, m) = (vec_count(n)?, vec_count(m)?);
+        let lo = match u32::try_from(lo) {
+            Ok(lo) if lo < 63 => lo,
+            _ => return Err(TxScriptError::InvalidState(format!("bit product offset {lo} out of range"))),
+        };
+        let q = u64::try_from(q).map_err(|_| TxScriptError::InvalidState(format!("bit product selector {q} is negative")))?;
+        with_field(vm, |vm, field| {
+            vm.consume_script_units(ScriptUnits(field.vec_units(VecOp::BitProduct, &[init.len(), bases.len()], &[n, m])?))?;
+            let out = field.bit_product(&init, &bases, q, lo, n, m)?;
+            vm.dstack.push(out.into())
+        })
+    }
     opcode OpUnknown235<0xeb, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpUnknown236<0xec, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpUnknown237<0xed, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
@@ -1987,8 +2017,6 @@ mod test {
     fn test_opcode_invalid() {
         let tests: Vec<Box<dyn OpCodeImplementation<PopulatedTransaction, SigHashReusedValuesUnsync>>> = vec![
             opcodes::OpUnknown202::empty().expect("Should accept empty"),
-            opcodes::OpUnknown233::empty().expect("Should accept empty"),
-            opcodes::OpUnknown234::empty().expect("Should accept empty"),
             opcodes::OpUnknown235::empty().expect("Should accept empty"),
             opcodes::OpUnknown236::empty().expect("Should accept empty"),
             opcodes::OpUnknown237::empty().expect("Should accept empty"),

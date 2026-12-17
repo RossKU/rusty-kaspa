@@ -374,6 +374,10 @@ pub fn vector_cases() -> Vec<Case> {
     }
     dot("MatVec QM31xM31 13x3".into(), qblob(39, 1), mblob(3, 5), 3, 13, 1000);
     dot("MatVec QM31xQM31 3x13".into(), qblob(39, 1), qblob(13, 5), 13, 3, 1000);
+    // Twiddle matrix: constant M31 matrix x CM31-point coordinates (15 x 8).
+    dot("Dot M31xM31 8x15".into(), mblob(120, 1), mblob(8, 3), 8, 15, 1000);
+    dot("Dot M31xM31 120x1".into(), mblob(120, 1), mblob(120, 3), 120, 1, 1000);
+    dot("Dot M31xM31 4x1".into(), mblob(4, 1), mblob(4, 3), 4, 1, 1000);
     // Single-operand vector ops: v n -> result.
     let mut unary = |name: String, op: u8, v: Vec<u8>, n: usize, iters: usize| {
         let mut prelude = vec![];
@@ -420,6 +424,35 @@ pub fn vector_cases() -> Vec<Case> {
         let base = [copies, pos, vec![OpDrop, Op2Drop, Op2Drop]].concat();
         cases.push(Case { name: format!("Fold QM31 s={s}"), prelude, depth: 4, body, base, n: 1000 });
     }
+    // OpFieldReduce: bytes n -> n canonical base elements (hash-to-field).
+    for (n, chunk) in [(1usize, 4usize), (8, 4), (16, 4), (2, 32), (64, 16)] {
+        let mut prelude = vec![];
+        define_m31(&mut prelude);
+        data(&mut prelude, &(0..n * chunk).map(|i| (i * 37 + 11) as u8 | 0x80).collect::<Vec<u8>>());
+        let mut args = vec![];
+        num(&mut args, n as i64);
+        let body = [vec![OpDup], args.clone(), vec![OpFieldReduce, OpDrop]].concat();
+        let base = [vec![OpDup], args, vec![Op2Drop]].concat();
+        cases.push(Case { name: format!("Reduce {chunk}B n={n}"), prelude, depth: 1, body, base, n: 1000 });
+    }
+    // OpFieldBitProduct: init bases q lo n m (CM31 points, all selector bits set = priced case).
+    let cblob = |n: usize, seed: u32| (0..n as u32).flat_map(|i| [e4((seed + i) * 7919 % P), e4((seed + 3 * i) * 104_729 % P)].concat()).collect::<Vec<u8>>();
+    for (n, m, q) in [(26usize, 1usize, (1i64 << 27) - 2), (23, 3, (1i64 << 27) - 1), (7, 4, (1i64 << 27) - 1), (26, 4, 0x2aa_aaaa)] {
+        let lo = 27 - n as i64;
+        let mut prelude = vec![];
+        define_m31(&mut prelude);
+        data(&mut prelude, &cblob(m, 5));
+        data(&mut prelude, &cblob(n * m, 9));
+        let mut args = vec![];
+        num(&mut args, q);
+        num(&mut args, lo);
+        num(&mut args, n as i64);
+        num(&mut args, m as i64);
+        let body = [vec![Op2Dup], args.clone(), vec![OpFieldBitProduct, OpDrop]].concat();
+        let base = [vec![Op2Dup], args, vec![Op2Drop, Op2Drop, Op2Drop]].concat();
+        cases.push(Case { name: format!("BitProduct CM31 n={n} m={m} q={q:#x}"), prelude, depth: 2, body, base, n: 1000 });
+    }
+
     // OpMerkleMulti (BLAKE2s): leaves positions siblings root depth shift log_m tag.
     let mut merkle = |name: String, depth: u32, log_m: u32, leaf_len: usize, positions: Vec<u32>, iters: usize| {
         let m = 1usize << log_m;

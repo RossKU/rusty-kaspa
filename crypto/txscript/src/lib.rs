@@ -10,7 +10,7 @@ mod field;
 /// Vector-opcode price constants (phase-2 prototype).
 pub mod field_prices {
     pub use crate::field::{VEC_FIXED, VEC_PER_BASE_MUL, VEC_PER_ELEMENT};
-    pub use crate::opcodes::{GATHER_FIXED_UNITS, GATHER_PER_ELEMENT_UNITS, MERKLE_MULTI_FIXED_UNITS};
+    pub use crate::opcodes::{GATHER_FIXED_UNITS, GATHER_PER_ELEMENT_UNITS, MERKLE_MULTI_FIXED_UNITS, MERKLE_MULTI_PER_HASH_UNITS};
 }
 pub mod hex;
 pub mod opcodes;

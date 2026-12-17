@@ -459,6 +459,8 @@ pub struct Parts {
     /// Payload layout of the one-transaction form: setup payload length, context length, record stride.
     pub onetx_layout: (usize, usize, usize),
     pub onetx_marks: Vec<Vec<(String, usize)>>,
+    /// Payload offsets of the per-round proof-of-work nonces (phase 6), in transcript order.
+    pub round_pow_offsets: Vec<usize>,
 }
 
 #[derive(Clone, Default)]
@@ -522,6 +524,20 @@ pub fn build_opts(pf: &Proof, opts: &Opts) -> Parts {
     // proof of work, PoW over a 52-byte prefixed digest, queries from reduced words.
     let sc = pf.j["config"]["transcript"].as_str() == Some("sc-4d8a7a0");
     let oods_nonce = if sc { usize::MAX } else { pl.put(&nonce("oods_pow_nonce")) };
+    // Optional per-round proof of work (phase 6, local stwo fork): bits in transcript order
+    // [OODS point, FRI batching coefficient, FRI fold 0, fold 1, ...]; nonces for the nonzero rounds.
+    let round_pow_bits: Vec<u32> =
+        pf.j["config"]["round_pow_bits"].as_array().map(|a| a.iter().map(u).collect()).unwrap_or_default();
+    let round_pow_nonces: Vec<usize> = pf.j["proof"]["round_pow_nonces"]
+        .as_array()
+        .map(|a| a.iter().map(|n| pl.put(&us(n).iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>())).collect())
+        .unwrap_or_default();
+    assert_eq!(round_pow_nonces.len(), round_pow_bits.iter().filter(|b| **b > 0).count());
+    // (bits, nonce offset) for transcript round r, if that round grinds.
+    let round_pow = |r: usize| -> Option<(u32, usize)> {
+        let bits = round_pow_bits.get(r).copied().unwrap_or(0);
+        (bits > 0).then(|| (bits, round_pow_nonces[round_pow_bits[..r].iter().filter(|b| **b > 0).count()]))
+    };
     let claimed: Vec<Q> = arr(pf.p("claimed_sums")).iter().map(qv).collect();
     let claimed_off = pl.put(&claimed.iter().flat_map(|q| eq_(*q)).collect::<Vec<_>>());
 
@@ -1007,6 +1023,9 @@ pub fn build_opts(pf: &Proof, opts: &Opts) -> Parts {
     if !sc {
         pow(&mut g, &mut n_draws, pf.c("oods_pow_bits"), oods_nonce);
     }
+    if let Some((bits, off)) = round_pow(0) {
+        pow(&mut g, &mut n_draws, bits, off);
+    }
 
     draw_qm31(&mut g, &mut n_draws);
     g.name("t");
@@ -1045,12 +1064,18 @@ pub fn build_opts(pf: &Proof, opts: &Opts) -> Parts {
     }
 
     g.section("composition check (translated circuit gates)");
+    if let Some((bits, off)) = round_pow(1) {
+        pow(&mut g, &mut n_draws, bits, off);
+    }
     draw_qm31(&mut g, &mut n_draws);
     g.name("oqc");
     g.expect("oqc", &eq_(oqc));
     for (l, &root) in fri_roots.iter().enumerate() {
         g.read(root, 32);
         mix(&mut g, &mut n_draws);
+        if let Some((bits, off)) = round_pow(2 + l) {
+            pow(&mut g, &mut n_draws, bits, off);
+        }
         draw_qm31(&mut g, &mut n_draws);
         g.name(&format!("fa{l}_0"));
         g.expect(&format!("fa{l}_0"), &eq_(fri_alphas[l]));
@@ -1678,6 +1703,7 @@ pub fn build_opts(pf: &Proof, opts: &Opts) -> Parts {
         onetx,
         onetx_layout: (q_base, ctx.len(), stride),
         onetx_marks,
+        round_pow_offsets: round_pow_nonces.clone(),
     }
 }
 
@@ -3747,6 +3773,17 @@ fn onetx_measure() {
             let (run, _) = time_input(&tx, &entry, 0);
             println!("ONETX tamper {what}: {:?}", run.ok);
             assert!(run.ok.is_err(), "tampered {what} accepted");
+        }
+        // Per-round proof-of-work nonces (phase 6): each one, low byte and high byte.
+        for (r, &off) in b.round_pow_offsets.iter().enumerate() {
+            for byte in [0, 7] {
+                let mut payload = built.payload.clone();
+                payload[off + byte] ^= 1;
+                let (tx, entry) = standalone(&built.redeem, &payload);
+                let (run, _) = time_input(&tx, &entry, 0);
+                println!("ONETX tamper round-pow nonce {r} byte {byte}: {:?}", run.ok);
+                assert!(run.ok.is_err(), "tampered round-pow nonce {r} accepted");
+            }
         }
     }
 }

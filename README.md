@@ -34,11 +34,11 @@ Notes on the per-round pow:
 
 Expected Kaspa cost of this proof (model, calibrated on smaller measured M31^6 proofs):
 
-| quantity | expected | limit |
+| quantity | value | limit |
 |---|---|---|
-| tx bytes | about 230,000 | |
+| tx bytes | 240,841 (measured) | |
 | charged compute | 482,911 (measured) | 500,000 |
-| transient | about 920,000 | 1,000,000 |
+| transient | 963,364 (measured) | 1,000,000 |
 
 Measured with this configuration: tx 240,841 bytes, charged compute 482,911, transient 963,364 (covenant form). See "Pass criteria".
 

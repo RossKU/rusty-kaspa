@@ -37,10 +37,10 @@ Expected Kaspa cost of this proof (model, calibrated on smaller measured M31^6 p
 | quantity | expected | limit |
 |---|---|---|
 | tx bytes | about 230,000 | |
-| charged compute | about 489,000 | 500,000 |
+| charged compute | 482,911 (measured) | 500,000 |
 | transient | about 920,000 | 1,000,000 |
 
-The margin is about 2%. The measured numbers are what count; see "Pass criteria".
+Measured with this configuration: tx 240,841 bytes, charged compute 482,911, transient 963,364 (covenant form). See "Pass criteria".
 
 ## Requirements
 
@@ -90,7 +90,7 @@ It clones four repositories at pinned commits into `work/`:
 | github.com/starkware-libs/stwo | `7b211edde786775016ef3eecb837a6240d8fe792` | `patches/stwo` |
 | github.com/starkware-libs/stwo-cairo | `82f21252a68ec006d73e299f5bf1ce6d4db0ee78` | `patches/stwo-cairo` |
 | github.com/starkware-libs/stwo-circuits | `4d8a7a062f7465f6244a7ab8ac40d515377fe6f8` | `patches/stwo-circuits` |
-| github.com/RossKU/rusty-kaspa, branch `stwo-vector-opcodes` | `13461c8f7d962abe125ebec68361c6823509478b` | none (used unchanged) |
+| github.com/RossKU/rusty-kaspa, branch `stwo-vector-opcodes` | `6bdd762ac148e4ba04244bf5fe5eee0cf24354cd` | none (used unchanged) |
 
 What the patches add:
 - **stwo:**

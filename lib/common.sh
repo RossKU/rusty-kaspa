@@ -14,7 +14,7 @@ STWO_CIRCUITS_URL=https://github.com/starkware-libs/stwo-circuits.git
 STWO_CIRCUITS_REV=4d8a7a062f7465f6244a7ab8ac40d515377fe6f8
 KASPA_URL=https://github.com/RossKU/rusty-kaspa.git
 KASPA_BRANCH=stwo-vector-opcodes
-KASPA_REV=13461c8f7d962abe125ebec68361c6823509478b
+KASPA_REV=6bdd762ac148e4ba04244bf5fe5eee0cf24354cd
 
 # Toolchains. stwo and stwo-circuits pin nightly-2026-01-15 in rust-toolchain.toml (rustup picks it
 # up automatically); the Kaspa crates need Rust >= 1.95.

@@ -1,0 +1,3137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RossKU <216238560+RossKU@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 14:44:12 +0900
+Subject: [PATCH] M31^6 secure field, per-round proof of work, external grinder
+
+- Optional cargo feature `m31_6`: the secure field becomes M31^6 = CM31[y]/(y^3 - 5), stored as
+  K[i] with K = M31[y]/(y^3 - 5) (coordinates [a0,a1,a2,b0,b1,b2]). The quartic field stays the
+  default. Degree-generic secure columns, FRI, quotients and logup; packed SIMD type.
+- Secure felt draws never span two channel hashes (one M31^6 felt per hash, two QM31 felts).
+- Proof of work up to 64 bits: two reduced hash words (word 0 == 0, then trailing zeros of word 1),
+  the same rule as `verify_pow_nonce`; the SIMD grinder searches the 64-bit nonce space.
+- Optional per-round proof of work before the OODS point, the FRI batching coefficient and every
+  FRI folding challenge (`core::round_pow`), prover and verifier side; with zero bits the
+  transcript is unchanged.
+- Optional external grinder: if `STWO_GRIND_CMD` is set, pow checks of at least
+  `STWO_GRIND_MIN_BITS` bits run `$STWO_GRIND_CMD <digest hex> <bits>` and use the `nonce=<u64>`
+  it prints; the nonce is verified before use.
+---
+ crates/constraint-framework/Cargo.toml        |   1 +
+ .../src/expr/assignment.rs                    |  19 +-
+ .../src/expr/evaluator.rs                     |   9 +-
+ .../constraint-framework/src/expr/format.rs   |  17 +-
+ crates/constraint-framework/src/expr/mod.rs   |  32 +-
+ .../constraint-framework/src/expr/simplify.rs |  22 +-
+ crates/constraint-framework/src/info.rs       |   2 +-
+ crates/constraint-framework/src/logup.rs      |   4 +-
+ .../constraint-framework/src/prover/logup.rs  |  46 ++-
+ crates/examples/Cargo.toml                    |   1 +
+ crates/examples/src/state_machine/mod.rs      |   2 +
+ crates/examples/src/wide_fibonacci/mod.rs     |  72 +++++
+ .../examples/src/xor/gkr_lookups/mle_eval.rs  |   6 +-
+ crates/stwo/Cargo.toml                        |   2 +
+ crates/stwo/src/core/channel/blake2s.rs       |  31 +-
+ crates/stwo/src/core/channel/keccak256.rs     |  31 +-
+ crates/stwo/src/core/channel/poseidon252.rs   |  31 +-
+ crates/stwo/src/core/circle.rs                |  26 +-
+ crates/stwo/src/core/fields/km31.rs           | 278 ++++++++++++++++++
+ crates/stwo/src/core/fields/mod.rs            |   1 +
+ crates/stwo/src/core/fields/qm31.rs           | 184 +-----------
+ crates/stwo/src/core/fields/qm31_quartic.rs   | 170 +++++++++++
+ crates/stwo/src/core/fields/qm31_sextic.rs    | 174 +++++++++++
+ crates/stwo/src/core/fri.rs                   |  19 +-
+ crates/stwo/src/core/mod.rs                   |   1 +
+ crates/stwo/src/core/pcs/mod.rs               |  11 +
+ crates/stwo/src/core/pcs/quotients.rs         |   6 +-
+ crates/stwo/src/core/pcs/verifier.rs          |   4 +
+ crates/stwo/src/core/round_pow.rs             |  75 +++++
+ crates/stwo/src/core/verifier.rs              |   6 +-
+ crates/stwo/src/prover/backend/cpu/fri.rs     |   7 +-
+ .../src/prover/backend/simd/accumulation.rs   |   4 +-
+ .../src/prover/backend/simd/blake2s_lifted.rs |   2 +-
+ crates/stwo/src/prover/backend/simd/column.rs | 174 ++++-------
+ crates/stwo/src/prover/backend/simd/fri.rs    |  49 ++-
+ crates/stwo/src/prover/backend/simd/grind.rs  |  47 ++-
+ crates/stwo/src/prover/backend/simd/km31.rs   | 206 +++++++++++++
+ .../src/prover/backend/simd/lookups/mle.rs    |   4 +-
+ crates/stwo/src/prover/backend/simd/mod.rs    |   1 +
+ crates/stwo/src/prover/backend/simd/qm31.rs   |  82 ++++--
+ .../stwo/src/prover/backend/simd/quotients.rs |  19 +-
+ crates/stwo/src/prover/backend/simd/utils.rs  |   2 +
+ .../prover/backend/simd/very_packed_m31.rs    |  15 +-
+ crates/stwo/src/prover/fri.rs                 |  12 +-
+ crates/stwo/src/prover/mod.rs                 |   4 +-
+ crates/stwo/src/prover/pcs/mod.rs             |   1 +
+ crates/stwo/src/prover/pcs/quotient_ops.rs    |  13 +-
+ .../src/prover/poly/circle/secure_poly.rs     |  22 +-
+ crates/stwo/src/prover/round_pow.rs           |  13 +
+ 49 files changed, 1428 insertions(+), 532 deletions(-)
+ create mode 100644 crates/stwo/src/core/fields/km31.rs
+ create mode 100644 crates/stwo/src/core/fields/qm31_quartic.rs
+ create mode 100644 crates/stwo/src/core/fields/qm31_sextic.rs
+ create mode 100644 crates/stwo/src/core/round_pow.rs
+ create mode 100644 crates/stwo/src/prover/backend/simd/km31.rs
+ create mode 100644 crates/stwo/src/prover/round_pow.rs
+
+diff --git a/crates/constraint-framework/Cargo.toml b/crates/constraint-framework/Cargo.toml
+index 954eea2..ee98a70 100644
+--- a/crates/constraint-framework/Cargo.toml
++++ b/crates/constraint-framework/Cargo.toml
+@@ -10,6 +10,7 @@ default = ["std"]
+ std = ["stwo/std", "itertools/use_std", "tracing/std", "num-traits/std", "stwo-std-shims/std"]
+ parallel = ["dep:rayon", "stwo/parallel"]
+ prover = ["stwo/prover", "std"]
++m31_6 = ["stwo/m31_6"]
+ 
+ [dependencies]
+ rayon = { workspace = true, optional = true }
+diff --git a/crates/constraint-framework/src/expr/assignment.rs b/crates/constraint-framework/src/expr/assignment.rs
+index c25ea8b..1d85009 100644
+--- a/crates/constraint-framework/src/expr/assignment.rs
++++ b/crates/constraint-framework/src/expr/assignment.rs
+@@ -199,12 +199,8 @@ impl ExtExpr {
+         E: EvalAtRow,
+     {
+         match self {
+-            Self::SecureCol([a, b, c, d]) => {
+-                let a = a.eval_expr::<E, C, V>(columns, vars);
+-                let b = b.eval_expr::<E, C, V>(columns, vars);
+-                let c = c.eval_expr::<E, C, V>(columns, vars);
+-                let d = d.eval_expr::<E, C, V>(columns, vars);
+-                E::combine_ef([a, b, c, d])
++            Self::SecureCol(coords) => {
++                E::combine_ef(coords.each_ref().map(|x| x.eval_expr::<E, C, V>(columns, vars)))
+             }
+             Self::Const(c) => E::EF::from(*c),
+             Self::Param(var) => ext_vars[&var.to_string()].clone(),
+@@ -226,12 +222,11 @@ impl ExtExpr {
+ 
+     pub fn collect_variables(&self) -> ExprVariables {
+         match self {
+-            ExtExpr::SecureCol([a, b, c, d]) => {
+-                a.collect_variables()
+-                    + b.collect_variables()
+-                    + c.collect_variables()
+-                    + d.collect_variables()
+-            }
++            ExtExpr::SecureCol(coords) => coords
++                .iter()
++                .map(|x| x.collect_variables())
++                .reduce(|a, b| a + b)
++                .unwrap(),
+             ExtExpr::Const(_) => ExprVariables::default(),
+             ExtExpr::Param(param) => ExprVariables::ext_param(param.to_string()),
+             ExtExpr::Add(a, b) => a.collect_variables() + b.collect_variables(),
+diff --git a/crates/constraint-framework/src/expr/evaluator.rs b/crates/constraint-framework/src/expr/evaluator.rs
+index a0caa1b..3a81c02 100644
+--- a/crates/constraint-framework/src/expr/evaluator.rs
++++ b/crates/constraint-framework/src/expr/evaluator.rs
+@@ -194,13 +194,8 @@ impl EvalAtRow for ExprEvaluator {
+         self.constraints.push(constraint.into());
+     }
+ 
+-    fn combine_ef(values: [Self::F; 4]) -> Self::EF {
+-        ExtExpr::SecureCol([
+-            Box::new(values[0].clone()),
+-            Box::new(values[1].clone()),
+-            Box::new(values[2].clone()),
+-            Box::new(values[3].clone()),
+-        ])
++    fn combine_ef(values: [Self::F; stwo::core::fields::qm31::SECURE_EXTENSION_DEGREE]) -> Self::EF {
++        ExtExpr::SecureCol(values.map(Box::new))
+     }
+ 
+     fn add_to_relation<R: Relation<Self::F, Self::EF>>(
+diff --git a/crates/constraint-framework/src/expr/format.rs b/crates/constraint-framework/src/expr/format.rs
+index 860ce07..ea987ad 100644
+--- a/crates/constraint-framework/src/expr/format.rs
++++ b/crates/constraint-framework/src/expr/format.rs
+@@ -26,24 +26,21 @@ impl BaseExpr {
+ impl ExtExpr {
+     pub fn format_expr(&self) -> String {
+         match self {
+-            ExtExpr::SecureCol([a, b, c, d]) => {
++            ExtExpr::SecureCol(coords) => {
+                 // If the expression's non-base components are all constant zeroes, return the base
+                 // field representation of its first part.
+-                if **b == BaseExpr::zero() && **c == BaseExpr::zero() && **d == BaseExpr::zero() {
+-                    a.format_expr()
++                if coords[1..].iter().all(|x| **x == BaseExpr::zero()) {
++                    coords[0].format_expr()
+                 } else {
+                     format!(
+-                        "QM31Impl::from_partial_evals([{}, {}, {}, {}])",
+-                        a.format_expr(),
+-                        b.format_expr(),
+-                        c.format_expr(),
+-                        d.format_expr()
++                        "QM31Impl::from_partial_evals([{}])",
++                        coords.iter().map(|x| x.format_expr()).collect::<Vec<_>>().join(", ")
+                     )
+                 }
+             }
+             ExtExpr::Const(c) => {
+-                let [v0, v1, v2, v3] = c.to_m31_array();
+-                format!("qm31({v0}, {v1}, {v2}, {v3})")
++                let vs = c.to_m31_array().map(|v| v.to_string());
++                format!("qm31({})", vs.join(", "))
+             }
+             ExtExpr::Param(v) => v.to_string(),
+             ExtExpr::Add(a, b) => format!("{} + {}", a.format_expr(), b.format_expr()),
+diff --git a/crates/constraint-framework/src/expr/mod.rs b/crates/constraint-framework/src/expr/mod.rs
+index a5dc1c4..55b98d3 100644
+--- a/crates/constraint-framework/src/expr/mod.rs
++++ b/crates/constraint-framework/src/expr/mod.rs
+@@ -10,9 +10,8 @@ use std::ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub};
+ pub use evaluator::ExprEvaluator;
+ use num_traits::{One, Zero};
+ use stwo::core::fields::FieldExpOps;
+-use stwo::core::fields::cm31::CM31;
+ use stwo::core::fields::m31::BaseField;
+-use stwo::core::fields::qm31::{QM31, SecureField};
++use stwo::core::fields::qm31::{SECURE_EXTENSION_DEGREE, SecureField};
+ 
+ /// A single base field column at index `idx` of interaction `interaction`, at mask offset `offset`.
+ #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+@@ -66,7 +65,7 @@ pub enum ExtExpr {
+     /// if `a = SecureCol(a0, a1, a2, a3)`, `b = SecureCol(b0, b1, b2, b3)` then
+     /// `a + b` evaluates to `Add(a, b)` rather than
+     /// `SecureCol(Add(a0, b0), Add(a1, b1), Add(a2, b2), Add(a3, b3))`
+-    SecureCol([Box<BaseExpr>; 4]),
++    SecureCol([Box<BaseExpr>; SECURE_EXTENSION_DEGREE]),
+     Const(SecureField),
+     /// Formal parameter to the AIR, for example the interaction elements of a relation.
+     Param(String),
+@@ -84,34 +83,23 @@ impl From<BaseField> for BaseExpr {
+ 
+ impl From<BaseField> for ExtExpr {
+     fn from(val: BaseField) -> Self {
+-        ExtExpr::SecureCol([
+-            Box::new(BaseExpr::from(val)),
+-            Box::new(BaseExpr::zero()),
+-            Box::new(BaseExpr::zero()),
+-            Box::new(BaseExpr::zero()),
+-        ])
++        ExtExpr::SecureCol(std::array::from_fn(|k| {
++            Box::new(if k == 0 { BaseExpr::from(val) } else { BaseExpr::zero() })
++        }))
+     }
+ }
+ 
+ impl From<SecureField> for ExtExpr {
+-    fn from(QM31(CM31(a, b), CM31(c, d)): SecureField) -> Self {
+-        ExtExpr::SecureCol([
+-            Box::new(BaseExpr::from(a)),
+-            Box::new(BaseExpr::from(b)),
+-            Box::new(BaseExpr::from(c)),
+-            Box::new(BaseExpr::from(d)),
+-        ])
++    fn from(value: SecureField) -> Self {
++        ExtExpr::SecureCol(value.to_m31_array().map(|v| Box::new(BaseExpr::from(v))))
+     }
+ }
+ 
+ impl From<BaseExpr> for ExtExpr {
+     fn from(expr: BaseExpr) -> Self {
+-        ExtExpr::SecureCol([
+-            Box::new(expr.clone()),
+-            Box::new(BaseExpr::zero()),
+-            Box::new(BaseExpr::zero()),
+-            Box::new(BaseExpr::zero()),
+-        ])
++        ExtExpr::SecureCol(std::array::from_fn(|k| {
++            Box::new(if k == 0 { expr.clone() } else { BaseExpr::zero() })
++        }))
+     }
+ }
+ 
+diff --git a/crates/constraint-framework/src/expr/simplify.rs b/crates/constraint-framework/src/expr/simplify.rs
+index df7faca..1386969 100644
+--- a/crates/constraint-framework/src/expr/simplify.rs
++++ b/crates/constraint-framework/src/expr/simplify.rs
+@@ -116,19 +116,15 @@ impl ExtExpr {
+     fn unchecked_simplify(&self) -> Self {
+         let simple = simplify_arithmetic!(self);
+         match simple {
+-            Self::SecureCol([a, b, c, d]) => {
+-                let a = a.unchecked_simplify();
+-                let b = b.unchecked_simplify();
+-                let c = c.unchecked_simplify();
+-                let d = d.unchecked_simplify();
+-                match (a.clone(), b.clone(), c.clone(), d.clone()) {
+-                    (
+-                        BaseExpr::Const(a_val),
+-                        BaseExpr::Const(b_val),
+-                        BaseExpr::Const(c_val),
+-                        BaseExpr::Const(d_val),
+-                    ) => ExtExpr::Const(SecureField::from_m31_array([a_val, b_val, c_val, d_val])),
+-                    _ => Self::SecureCol([Box::new(a), Box::new(b), Box::new(c), Box::new(d)]),
++            Self::SecureCol(coords) => {
++                let coords = coords.each_ref().map(|x| x.unchecked_simplify());
++                if coords.iter().all(|x| matches!(x, BaseExpr::Const(_))) {
++                    ExtExpr::Const(SecureField::from_m31_array(coords.map(|x| match x {
++                        BaseExpr::Const(v) => v,
++                        _ => unreachable!(),
++                    })))
++                } else {
++                    Self::SecureCol(coords.map(Box::new))
+                 }
+             }
+             other => other,
+diff --git a/crates/constraint-framework/src/info.rs b/crates/constraint-framework/src/info.rs
+index 74915af..2b3e52b 100644
+--- a/crates/constraint-framework/src/info.rs
++++ b/crates/constraint-framework/src/info.rs
+@@ -88,7 +88,7 @@ impl EvalAtRow for InfoEvaluator {
+         self.n_constraints += 1;
+     }
+ 
+-    fn combine_ef(values: [Self::F; 4]) -> Self::EF {
++    fn combine_ef(values: [Self::F; stwo::core::fields::qm31::SECURE_EXTENSION_DEGREE]) -> Self::EF {
+         let mut res = ExtensionFieldCounter::zero();
+         let _ = values.map(|v| res.merge(v));
+         res
+diff --git a/crates/constraint-framework/src/logup.rs b/crates/constraint-framework/src/logup.rs
+index a11cb69..9308266 100644
+--- a/crates/constraint-framework/src/logup.rs
++++ b/crates/constraint-framework/src/logup.rs
+@@ -93,8 +93,8 @@ impl<const N: usize> LookupElements<N> {
+     }
+ 
+     pub fn dummy() -> Self {
+-        let z = SecureField::from_u32_unchecked(1, 2, 3, 4);
+-        let alpha = SecureField::from_u32_unchecked(4, 3, 2, 1);
++        let z = SecureField::from_m31_array(std::array::from_fn(|k| (k as u32 + 1).into()));
++        let alpha = SecureField::from_m31_array(std::array::from_fn(|k| (4 + k as u32).into()));
+         let mut cur = SecureField::one();
+         let alpha_powers = array::from_fn(|_| {
+             let res = cur;
+diff --git a/crates/constraint-framework/src/prover/logup.rs b/crates/constraint-framework/src/prover/logup.rs
+index 1e09933..d09a13c 100644
+--- a/crates/constraint-framework/src/prover/logup.rs
++++ b/crates/constraint-framework/src/prover/logup.rs
+@@ -1,4 +1,4 @@
+-use itertools::{Itertools, multizip};
++use itertools::Itertools;
+ use num_traits::Zero;
+ #[cfg(feature = "parallel")]
+ use rayon::prelude::*;
+@@ -76,15 +76,17 @@ impl LogupTraceGenerator {
+         let length = 1 << self.log_size;
+         assert_eq!(iter.len() * N_LANES, length);
+ 
+-        let (((c0, c1), c2), c3) = (self.denom.data.par_iter_mut())
+-            .zip(iter)
+-            .map(|(dst_denom, (numerator, denom))| {
+-                *dst_denom = denom;
+-                let [c0, c1, c2, c3] = numerator.into_packed_m31s();
+-                (((c0, c1), c2), c3)
+-            })
+-            .unzip();
+-        let columns = [c0, c1, c2, c3].map(BaseColumn::from_simd);
++        let coords: Vec<[PackedBaseField; SECURE_EXTENSION_DEGREE]> =
++            (self.denom.data.par_iter_mut())
++                .zip(iter)
++                .map(|(dst_denom, (numerator, denom))| {
++                    *dst_denom = denom;
++                    numerator.into_packed_m31s()
++                })
++                .collect();
++        let columns: [BaseColumn; SECURE_EXTENSION_DEGREE] = std::array::from_fn(|k| {
++            BaseColumn::from_simd(coords.iter().map(|c| c[k]).collect::<Vec<_>>())
++        });
+         let numerator = SecureColumnByCoords::<SimdBackend> { columns };
+ 
+         LogupColGenerator { trace_gen: self, numerator }.finalize_col();
+@@ -194,20 +196,18 @@ impl LogupColGenerator<'_> {
+     // TODO(Ohad): remove.
+     pub fn iter_mut(&mut self) -> impl Iterator<Item = FractionWriter<'_>> {
+         let denom = self.trace_gen.denom.data.iter_mut();
+-        let [coord0, coord1, coord2, coord3] =
+-            self.numerator.columns.each_mut().map(|s| &mut s.data);
+-        multizip((coord0, coord1, coord2, coord3, denom))
+-            .map(|(n0, n1, n2, n3, d)| FractionWriter { numerator: [n0, n1, n2, n3], denom: d })
++        let mut coords = self.numerator.columns.each_mut().map(|s| s.data.iter_mut());
++        denom.map(move |d| FractionWriter {
++            numerator: coords.each_mut().map(|it| it.next().unwrap()),
++            denom: d,
++        })
+     }
+ 
+     // TODO(Ohad): remove.
+     #[cfg(feature = "parallel")]
+     pub fn par_iter_mut(&mut self) -> impl IndexedParallelIterator<Item = FractionWriter<'_>> {
+-        let [coord0, coord1, coord2, coord3] =
+-            self.numerator.columns.each_mut().map(|s| &mut s.data);
+-        (coord0, coord1, coord2, coord3, &mut self.trace_gen.denom.data)
+-            .into_par_iter()
+-            .map(|(n0, n1, n2, n3, d)| FractionWriter { numerator: [n0, n1, n2, n3], denom: d })
++        let writers: Vec<FractionWriter<'_>> = self.iter_mut().collect();
++        writers.into_par_iter()
+     }
+ }
+ 
+@@ -223,11 +223,9 @@ impl FractionWriter<'_> {
+             denom.to_array().iter().all(|x| *x != SecureField::zero()),
+             "denom is zero {denom:?}"
+         );
+-        let [c0, c1, c2, c3] = numerator.into_packed_m31s();
+-        *self.numerator[0] = c0;
+-        *self.numerator[1] = c1;
+-        *self.numerator[2] = c2;
+-        *self.numerator[3] = c3;
++        for (dst, c) in self.numerator.into_iter().zip(numerator.into_packed_m31s()) {
++            *dst = c;
++        }
+         *self.denom = denom;
+     }
+ }
+diff --git a/crates/examples/Cargo.toml b/crates/examples/Cargo.toml
+index a0f0110..a04d358 100644
+--- a/crates/examples/Cargo.toml
++++ b/crates/examples/Cargo.toml
+@@ -9,6 +9,7 @@ description = "Example implementations using the STWO prover"
+ parallel = ["dep:rayon", "stwo/parallel"]
+ tracing = ["stwo/tracing"]
+ slow-tests = []
++m31_6 = ["stwo/m31_6", "stwo-constraint-framework/m31_6"]
+ 
+ [lib]
+ bench = false
+diff --git a/crates/examples/src/state_machine/mod.rs b/crates/examples/src/state_machine/mod.rs
+index 67a4973..3679957 100644
+--- a/crates/examples/src/state_machine/mod.rs
++++ b/crates/examples/src/state_machine/mod.rs
+@@ -169,6 +169,7 @@ mod tests {
+     use stwo::core::fields::qm31::QM31;
+     use stwo::core::pcs::{PcsConfig, TreeVec};
+     use stwo::core::poly::circle::CanonicCoset;
++    #[cfg(not(feature = "m31_6"))]
+     use stwo_constraint_framework::expr::ExprEvaluator;
+     use stwo_constraint_framework::{
+         FrameworkEval, Relation, TraceLocationAllocator, assert_constraints_on_polys,
+@@ -290,6 +291,7 @@ mod tests {
+         verify_state_machine(verifier_channel, components, proof).unwrap();
+     }
+ 
++    #[cfg(not(feature = "m31_6"))]
+     #[test]
+     fn test_state_machine_constraint_repr() {
+         let log_n_rows = 8;
+diff --git a/crates/examples/src/wide_fibonacci/mod.rs b/crates/examples/src/wide_fibonacci/mod.rs
+index 8c75f8c..12a5dd4 100644
+--- a/crates/examples/src/wide_fibonacci/mod.rs
++++ b/crates/examples/src/wide_fibonacci/mod.rs
+@@ -236,6 +236,78 @@ mod tests {
+         }
+     }
+ 
++    /// Per-round proof of work (OODS, FRI batching, every folding challenge): honest nonces verify,
++    /// a missing or altered nonce is rejected. Uses the process-global `round_pow` state, so it is
++    /// ignored by default; run alone: `cargo test -- --ignored --test-threads=1 round_pow`.
++    #[test]
++    #[ignore]
++    fn test_wide_fib_prove_with_round_pow() {
++        use stwo::core::round_pow::{self, RoundPowBits};
++        let log_n_instances = 6;
++        let config = PcsConfig {
++            pow_bits: 10,
++            fri_config: FriConfig::new(0, 1, 3, 2),
++            min_lifting_log_size: 0,
++        };
++        let twiddles = SimdBackend::precompute_twiddles(
++            CanonicCoset::new(log_n_instances + 1 + config.fri_config.log_blowup_factor)
++                .circle_domain()
++                .half_coset,
++        );
++        let prove_once = || {
++            let prover_channel = &mut Blake2sM31Channel::default();
++            let mut commitment_scheme =
++                CommitmentSchemeProver::<SimdBackend, Blake2sM31MerkleChannel>::new(config, &twiddles);
++            let mut tree_builder = commitment_scheme.tree_builder();
++            tree_builder.extend_evals(vec![]);
++            tree_builder.commit(prover_channel);
++            let trace =
++                generate_trace::<FIB_SEQUENCE_LENGTH, _>(&generate_test_inputs(log_n_instances));
++            let mut tree_builder = commitment_scheme.tree_builder();
++            tree_builder.extend_evals(trace);
++            tree_builder.commit(prover_channel);
++            let component = WideFibonacciComponent::new(
++                &mut TraceLocationAllocator::default(),
++                WideFibonacciEval::<FIB_SEQUENCE_LENGTH> { log_n_rows: log_n_instances },
++                SecureField::zero(),
++            );
++            let proof = prove::<SimdBackend, Blake2sM31MerkleChannel>(
++                &[&component],
++                prover_channel,
++                commitment_scheme,
++            )
++            .unwrap();
++            (component, proof)
++        };
++        let verify_with = |component: &WideFibonacciComponent<FIB_SEQUENCE_LENGTH>,
++                           proof: stwo::core::proof::StarkProof<_>,
++                           nonces: Vec<u64>| {
++            round_pow::set_nonces(nonces);
++            let verifier_channel = &mut Blake2sM31Channel::default();
++            let commitment_scheme =
++                &mut CommitmentSchemeVerifier::<Blake2sM31MerkleChannel>::new(config);
++            let sizes = component.trace_log_degree_bounds();
++            commitment_scheme.commit(proof.commitments[0], &sizes[0], verifier_channel);
++            commitment_scheme.commit(proof.commitments[1], &sizes[1], verifier_channel);
++            verify(&[component], verifier_channel, commitment_scheme, proof)
++        };
++
++        round_pow::set_bits(Some(RoundPowBits { oods: 6, batch: 7, folds: vec![5, 0, 4, 3] }));
++        let _ = round_pow::take_recorded();
++        let (component, proof) = prove_once();
++        let nonces = round_pow::take_recorded();
++        assert!(nonces.len() >= 4, "{nonces:?}");
++        verify_with(&component, proof.clone(), nonces.clone()).unwrap();
++        for i in 0..nonces.len() {
++            let mut bad = nonces.clone();
++            bad[i] = bad[i].wrapping_add(1);
++            assert!(verify_with(&component, proof.clone(), bad).is_err(), "tampered nonce {i}");
++        }
++        assert!(verify_with(&component, proof.clone(), nonces[..nonces.len() - 1].to_vec()).is_err());
++        round_pow::set_bits(None);
++        assert!(verify_with(&component, proof, vec![]).is_err(), "rounds ignored by the verifier");
++    }
++
+     /// Tests the subdomain evaluation path (log_expansion > 0) by using log_blowup_factor = 2
+     /// with constraint degree 1, so the committed domain is larger than the eval domain.
+     #[test_log::test]
+diff --git a/crates/examples/src/xor/gkr_lookups/mle_eval.rs b/crates/examples/src/xor/gkr_lookups/mle_eval.rs
+index 8cbdc83..74e2e82 100644
+--- a/crates/examples/src/xor/gkr_lookups/mle_eval.rs
++++ b/crates/examples/src/xor/gkr_lookups/mle_eval.rs
+@@ -741,7 +741,7 @@ mod tests {
+     use rand::{Rng, SeedableRng};
+     use stwo::core::air::{Component, Components};
+     use stwo::core::channel::Blake2sChannel;
+-    use stwo::core::circle::SECURE_FIELD_CIRCLE_GEN;
++    use stwo::core::circle::CirclePoint as SecureCirclePointForTests;
+     use stwo::core::fields::m31::BaseField;
+     use stwo::core::fields::qm31::SecureField;
+     use stwo::core::pcs::{CommitmentSchemeVerifier, PcsConfig, TreeVec};
+@@ -1128,7 +1128,7 @@ mod tests {
+         let coset = CanonicCoset::new(LOG_SIZE).coset();
+         let col_eval = IsStepWithOffset::new(LOG_SIZE, LOG_STEP, OFFSET).gen_column_simd();
+         let col_poly = col_eval.interpolate();
+-        let p = SECURE_FIELD_CIRCLE_GEN;
++        let p = SecureCirclePointForTests::<SecureField>::get_point(1);
+ 
+         let eval = eval_step_selector_with_offset(coset, OFFSET, LOG_STEP, p);
+ 
+@@ -1144,7 +1144,7 @@ mod tests {
+         let col_eval = gen_carry_quotient_col(&eval_point);
+         let twiddles = SimdBackend::precompute_twiddles(col_eval.domain.half_coset);
+         let col_poly = col_eval.interpolate_with_twiddles(&twiddles);
+-        let p = SECURE_FIELD_CIRCLE_GEN;
++        let p = SecureCirclePointForTests::<SecureField>::get_point(1);
+ 
+         let eval = eval_carry_quotient_col(&mle_eval_point, p);
+ 
+diff --git a/crates/stwo/Cargo.toml b/crates/stwo/Cargo.toml
+index f328cc0..e4ccd99 100644
+--- a/crates/stwo/Cargo.toml
++++ b/crates/stwo/Cargo.toml
+@@ -24,6 +24,8 @@ std = [
+ prover = ["std", "tracing/attributes"]
+ parallel = ["rayon", "indexmap/rayon"]
+ slow-tests = []
++# Secure field M31^6 = CM31[y]/(y^3 - 5) instead of QM31 (non-additive: changes proofs).
++m31_6 = []
+ tracing = []
+ # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+ 
+diff --git a/crates/stwo/src/core/channel/blake2s.rs b/crates/stwo/src/core/channel/blake2s.rs
+index e4c3e04..2f5e1c7 100644
+--- a/crates/stwo/src/core/channel/blake2s.rs
++++ b/crates/stwo/src/core/channel/blake2s.rs
+@@ -88,16 +88,21 @@ impl<const IS_M31_OUTPUT: bool> Channel for Blake2sChannelGeneric<IS_M31_OUTPUT>
+     }
+ 
+     fn draw_secure_felts(&mut self, n_felts: usize) -> Vec<SecureField> {
+-        let mut felts = iter::from_fn(|| Some(self.draw_base_felts())).flatten();
+-        let secure_felts = iter::from_fn(|| {
+-            Some(SecureField::from_m31_array([
+-                felts.next()?,
+-                felts.next()?,
+-                felts.next()?,
+-                felts.next()?,
+-            ]))
+-        });
+-        secure_felts.take(n_felts).collect()
++        // Each hash yields `FELTS_PER_HASH / SECURE_EXTENSION_DEGREE` secure felts (2 for QM31, 1
++        // for M31^6, whose last two words are discarded); a felt never spans two hashes.
++        let per_hash = FELTS_PER_HASH / SECURE_EXTENSION_DEGREE;
++        iter::from_fn(|| Some(self.draw_base_felts()))
++            .flat_map(|felts| {
++                (0..per_hash).map(move |k| {
++                    SecureField::from_m31_array(
++                        felts[k * SECURE_EXTENSION_DEGREE..(k + 1) * SECURE_EXTENSION_DEGREE]
++                            .try_into()
++                            .unwrap(),
++                    )
++                })
++            })
++            .take(n_felts)
++            .collect()
+     }
+ 
+     fn draw_u32s(&mut self) -> Vec<u32> {
+@@ -160,7 +165,11 @@ mod tests {
+         assert_eq!(channel.n_draws, 1);
+ 
+         channel.draw_secure_felts(9);
+-        assert_eq!(channel.n_draws, 6);
++        // 1 + ceil(9 * SECURE_EXTENSION_DEGREE / FELTS_PER_HASH) (6 for QM31).
++        assert_eq!(
++            channel.n_draws as usize,
++            1 + 9usize.div_ceil(super::FELTS_PER_HASH / crate::core::fields::qm31::SECURE_EXTENSION_DEGREE)
++        );
+     }
+ 
+     #[test]
+diff --git a/crates/stwo/src/core/channel/keccak256.rs b/crates/stwo/src/core/channel/keccak256.rs
+index 9bd487d..56d7534 100644
+--- a/crates/stwo/src/core/channel/keccak256.rs
++++ b/crates/stwo/src/core/channel/keccak256.rs
+@@ -88,16 +88,21 @@ impl Channel for Keccak256Channel {
+     }
+ 
+     fn draw_secure_felts(&mut self, n_felts: usize) -> Vec<SecureField> {
+-        let mut felts = iter::from_fn(|| Some(self.draw_base_felts())).flatten();
+-        let secure_felts = iter::from_fn(|| {
+-            Some(SecureField::from_m31_array([
+-                felts.next()?,
+-                felts.next()?,
+-                felts.next()?,
+-                felts.next()?,
+-            ]))
+-        });
+-        secure_felts.take(n_felts).collect()
++        // Each hash yields `FELTS_PER_HASH / SECURE_EXTENSION_DEGREE` secure felts (2 for QM31, 1
++        // for M31^6, whose last two words are discarded); a felt never spans two hashes.
++        let per_hash = FELTS_PER_HASH / SECURE_EXTENSION_DEGREE;
++        iter::from_fn(|| Some(self.draw_base_felts()))
++            .flat_map(|felts| {
++                (0..per_hash).map(move |k| {
++                    SecureField::from_m31_array(
++                        felts[k * SECURE_EXTENSION_DEGREE..(k + 1) * SECURE_EXTENSION_DEGREE]
++                            .try_into()
++                            .unwrap(),
++                    )
++                })
++            })
++            .take(n_felts)
++            .collect()
+     }
+ 
+     fn draw_u32s(&mut self) -> Vec<u32> {
+@@ -159,7 +164,11 @@ mod tests {
+         assert_eq!(channel.n_draws, 1);
+ 
+         channel.draw_secure_felts(9);
+-        assert_eq!(channel.n_draws, 6);
++        // 1 + ceil(9 * SECURE_EXTENSION_DEGREE / FELTS_PER_HASH) (6 for QM31).
++        assert_eq!(
++            channel.n_draws as usize,
++            1 + 9usize.div_ceil(super::FELTS_PER_HASH / crate::core::fields::qm31::SECURE_EXTENSION_DEGREE)
++        );
+     }
+ 
+     #[test]
+diff --git a/crates/stwo/src/core/channel/poseidon252.rs b/crates/stwo/src/core/channel/poseidon252.rs
+index 32982ba..a2abffc 100644
+--- a/crates/stwo/src/core/channel/poseidon252.rs
++++ b/crates/stwo/src/core/channel/poseidon252.rs
+@@ -114,16 +114,21 @@ impl Channel for Poseidon252Channel {
+     }
+ 
+     fn draw_secure_felts(&mut self, n_felts: usize) -> Vec<SecureField> {
+-        let mut felts = iter::from_fn(|| Some(self.draw_base_felts())).flatten();
+-        let secure_felts = iter::from_fn(|| {
+-            Some(SecureField::from_m31_array([
+-                felts.next()?,
+-                felts.next()?,
+-                felts.next()?,
+-                felts.next()?,
+-            ]))
+-        });
+-        secure_felts.take(n_felts).collect()
++        // Each hash yields `FELTS_PER_HASH / SECURE_EXTENSION_DEGREE` secure felts (2 for QM31, 1
++        // for M31^6, whose last two words are discarded); a felt never spans two hashes.
++        let per_hash = FELTS_PER_HASH / SECURE_EXTENSION_DEGREE;
++        iter::from_fn(|| Some(self.draw_base_felts()))
++            .flat_map(|felts| {
++                (0..per_hash).map(move |k| {
++                    SecureField::from_m31_array(
++                        felts[k * SECURE_EXTENSION_DEGREE..(k + 1) * SECURE_EXTENSION_DEGREE]
++                            .try_into()
++                            .unwrap(),
++                    )
++                })
++            })
++            .take(n_felts)
++            .collect()
+     }
+ 
+     /// Draws 7 u32s.
+@@ -172,7 +177,11 @@ mod tests {
+         assert_eq!(channel.n_draws, 1);
+ 
+         channel.draw_secure_felts(9);
+-        assert_eq!(channel.n_draws, 6);
++        // 1 + ceil(9 * SECURE_EXTENSION_DEGREE / FELTS_PER_HASH) (6 for QM31).
++        assert_eq!(
++            channel.n_draws as usize,
++            1 + 9usize.div_ceil(super::FELTS_PER_HASH / crate::core::fields::qm31::SECURE_EXTENSION_DEGREE)
++        );
+     }
+ 
+     #[test]
+diff --git a/crates/stwo/src/core/circle.rs b/crates/stwo/src/core/circle.rs
+index cff8b59..976f34d 100644
+--- a/crates/stwo/src/core/circle.rs
++++ b/crates/stwo/src/core/circle.rs
+@@ -6,6 +6,7 @@ use super::fields::m31::{BaseField, M31};
+ use super::fields::qm31::SecureField;
+ use super::fields::{ComplexConjugate, Field, FieldExpOps};
+ use crate::core::channel::Channel;
++#[cfg(not(feature = "m31_6"))]
+ use crate::core::fields::qm31::P4;
+ 
+ /// A point on the complex circle. Treated as an additive group.
+@@ -142,11 +143,24 @@ impl<F: Field> ComplexConjugate for CirclePoint<F> {
+ }
+ 
+ impl CirclePoint<SecureField> {
++    #[cfg(not(feature = "m31_6"))]
+     pub fn get_point(index: u128) -> Self {
+         assert!(index < SECURE_FIELD_CIRCLE_ORDER);
+         SECURE_FIELD_CIRCLE_GEN.mul(index)
+     }
+ 
++    /// M31^6: `index * B`, with `B` the stereographic image of a fixed field element (the group
++    /// order p^6 - 1 does not fit in u128, and no generator is tabulated; tests only need distinct
++    /// points).
++    #[cfg(feature = "m31_6")]
++    pub fn get_point(index: u128) -> Self {
++        let t = SecureField::from_u32_unchecked(3, 7, 11, 13, 17, 19);
++        let t_square = t.square();
++        let inv = (t_square + SecureField::one()).inverse();
++        let base = Self { x: (SecureField::one() - t_square) * inv, y: t.double() * inv };
++        base.mul(index)
++    }
++
+     pub fn get_random_point<C: Channel>(channel: &mut C) -> Self {
+         let t = channel.draw_secure_felt();
+         let t_square = t.square();
+@@ -185,12 +199,14 @@ pub const M31_CIRCLE_GEN: CirclePoint<M31> =
+ pub const M31_CIRCLE_LOG_ORDER: u32 = 31;
+ 
+ /// A generator for the circle group over [SecureField].
++#[cfg(not(feature = "m31_6"))]
+ pub const SECURE_FIELD_CIRCLE_GEN: CirclePoint<SecureField> = CirclePoint {
+     x: SecureField::from_u32_unchecked(1, 0, 478637715, 513582971),
+     y: SecureField::from_u32_unchecked(992285211, 649143431, 740191619, 1186584352),
+ };
+ 
+ /// Order of [SECURE_FIELD_CIRCLE_GEN].
++#[cfg(not(feature = "m31_6"))]
+ pub const SECURE_FIELD_CIRCLE_ORDER: u128 = P4 - 1;
+ 
+ /// Integer i that represent the circle point i * CIRCLE_GEN. Treated as an
+@@ -408,6 +424,7 @@ impl<T: Add<Output = T> + Copy> Iterator for CosetIterator<T> {
+ }
+ 
+ #[cfg(test)]
++#[cfg_attr(feature = "m31_6", allow(unused_imports))]
+ mod tests {
+     use hashbrown::HashSet;
+     use num_traits::{One, Pow};
+@@ -415,9 +432,13 @@ mod tests {
+ 
+     use super::{CirclePointIndex, Coset};
+     use crate::core::channel::Blake2sChannel;
+-    use crate::core::circle::{CirclePoint, SECURE_FIELD_CIRCLE_GEN};
++    use crate::core::circle::CirclePoint;
++    #[cfg(not(feature = "m31_6"))]
++    use crate::core::circle::SECURE_FIELD_CIRCLE_GEN;
+     use crate::core::fields::FieldExpOps;
+-    use crate::core::fields::qm31::{P4, SecureField};
++    use crate::core::fields::qm31::SecureField;
++    #[cfg(not(feature = "m31_6"))]
++    use crate::core::fields::qm31::P4;
+     use crate::core::poly::circle::CanonicCoset;
+ 
+     #[test]
+@@ -464,6 +485,7 @@ mod tests {
+         assert_ne!(first_random_circle_point, CirclePoint::get_random_point(&mut channel));
+     }
+ 
++    #[cfg(not(feature = "m31_6"))]
+     #[test]
+     pub fn test_secure_field_circle_gen() {
+         let prime_factors = [
+diff --git a/crates/stwo/src/core/fields/km31.rs b/crates/stwo/src/core/fields/km31.rs
+new file mode 100644
+index 0000000..301367e
+--- /dev/null
++++ b/crates/stwo/src/core/fields/km31.rs
+@@ -0,0 +1,278 @@
++//! Cubic extension of M31: `K = M31[y] / (y^3 - 5)`.
++//!
++//! 5 is not a cube in M31 (p = 2^31 - 1 = 1 mod 3), so `y^3 - 5` is irreducible over M31, and
++//! also over CM31 (an irreducible cubic stays irreducible in a quadratic extension). With the
++//! `m31_6` feature the secure field is `K[i] / (i^2 + 1) = CM31[y] / (y^3 - 5)`, a degree-6
++//! extension of M31, and `K` is the subfield fixed by its unique involution (`i -> -i`, the
++//! `p^3`-Frobenius). `K` plays the role that `CM31` plays for `QM31` in the circle DEEP quotients.
++use core::fmt::{Debug, Display};
++use core::ops::{
++    Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Rem, RemAssign, Sub, SubAssign,
++};
++
++use rand::distr::{Distribution, StandardUniform};
++use serde::{Deserialize, Serialize};
++
++use super::{ComplexConjugate, ExtensionOf, FieldExpOps};
++use crate::core::fields::m31::M31;
++use crate::impl_field;
++
++/// `y^3 = KM31_W`.
++pub const KM31_W: u32 = 5;
++
++/// Element `a + b y + c y^2` of `M31[y] / (y^3 - 5)`.
++#[derive(Copy, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
++pub struct KM31(pub M31, pub M31, pub M31);
++
++impl_field!(KM31, KM31_W);
++
++impl KM31 {
++    pub const fn from_u32_unchecked(a: u32, b: u32, c: u32) -> Self {
++        Self(M31::from_u32_unchecked(a), M31::from_u32_unchecked(b), M31::from_u32_unchecked(c))
++    }
++
++    pub const fn from_m31(a: M31, b: M31, c: M31) -> Self {
++        Self(a, b, c)
++    }
++
++    #[inline(always)]
++    fn mul_w(x: M31) -> M31 {
++        // 5x = 4x + x.
++        let x2 = x + x;
++        x2 + x2 + x
++    }
++}
++
++impl ExtensionOf<M31> for KM31 {
++    const EXTENSION_DEGREE: usize = 3;
++}
++
++impl Display for KM31 {
++    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
++        write!(f, "{} + {}y + {}y^2", self.0, self.1, self.2)
++    }
++}
++
++impl Debug for KM31 {
++    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
++        write!(f, "{} + {}y + {}y^2", self.0, self.1, self.2)
++    }
++}
++
++impl Add for KM31 {
++    type Output = Self;
++    fn add(self, rhs: Self) -> Self {
++        Self(self.0 + rhs.0, self.1 + rhs.1, self.2 + rhs.2)
++    }
++}
++
++impl Sub for KM31 {
++    type Output = Self;
++    fn sub(self, rhs: Self) -> Self {
++        Self(self.0 - rhs.0, self.1 - rhs.1, self.2 - rhs.2)
++    }
++}
++
++impl Neg for KM31 {
++    type Output = Self;
++    fn neg(self) -> Self {
++        Self(-self.0, -self.1, -self.2)
++    }
++}
++
++impl Mul for KM31 {
++    type Output = Self;
++    fn mul(self, rhs: Self) -> Self {
++        let (a0, a1, a2) = (self.0, self.1, self.2);
++        let (b0, b1, b2) = (rhs.0, rhs.1, rhs.2);
++        // Karatsuba-style products.
++        let v0 = a0 * b0;
++        let v1 = a1 * b1;
++        let v2 = a2 * b2;
++        let m01 = (a0 + a1) * (b0 + b1) - v0 - v1; // a0b1 + a1b0
++        let m12 = (a1 + a2) * (b1 + b2) - v1 - v2; // a1b2 + a2b1
++        let m02 = (a0 + a2) * (b0 + b2) - v0 - v2; // a0b2 + a2b0
++        Self(v0 + Self::mul_w(m12), m01 + Self::mul_w(v2), m02 + v1)
++    }
++}
++
++impl num_traits::Zero for KM31 {
++    fn zero() -> Self {
++        Self(M31::zero(), M31::zero(), M31::zero())
++    }
++    fn is_zero(&self) -> bool {
++        self.0.is_zero() && self.1.is_zero() && self.2.is_zero()
++    }
++}
++
++impl num_traits::One for KM31 {
++    fn one() -> Self {
++        Self(M31::one(), M31::zero(), M31::zero())
++    }
++}
++
++impl FieldExpOps for KM31 {
++    fn inverse(&self) -> Self {
++        assert!(!num_traits::Zero::is_zero(self), "0 has no inverse");
++        let (a0, a1, a2) = (self.0, self.1, self.2);
++        // Adjugate of multiplication-by-a in K = M31[y]/(y^3 - 5).
++        let t0 = a0 * a0 - Self::mul_w(a1 * a2);
++        let t1 = Self::mul_w(a2 * a2) - a0 * a1;
++        let t2 = a1 * a1 - a0 * a2;
++        let norm = a0 * t0 + Self::mul_w(a2 * t1 + a1 * t2);
++        let norm_inv = norm.inverse();
++        Self(t0 * norm_inv, t1 * norm_inv, t2 * norm_inv)
++    }
++}
++
++impl ComplexConjugate for KM31 {
++    /// `K` is fixed by the secure field's involution.
++    fn complex_conjugate(&self) -> Self {
++        *self
++    }
++}
++
++impl Add<M31> for KM31 {
++    type Output = Self;
++    fn add(self, rhs: M31) -> Self {
++        Self(self.0 + rhs, self.1, self.2)
++    }
++}
++
++impl Add<KM31> for M31 {
++    type Output = KM31;
++    fn add(self, rhs: KM31) -> KM31 {
++        rhs + self
++    }
++}
++
++impl Sub<M31> for KM31 {
++    type Output = Self;
++    fn sub(self, rhs: M31) -> Self {
++        Self(self.0 - rhs, self.1, self.2)
++    }
++}
++
++impl Sub<KM31> for M31 {
++    type Output = KM31;
++    fn sub(self, rhs: KM31) -> KM31 {
++        -rhs + self
++    }
++}
++
++impl Mul<M31> for KM31 {
++    type Output = Self;
++    fn mul(self, rhs: M31) -> Self {
++        Self(self.0 * rhs, self.1 * rhs, self.2 * rhs)
++    }
++}
++
++impl Mul<KM31> for M31 {
++    type Output = KM31;
++    fn mul(self, rhs: KM31) -> KM31 {
++        rhs * self
++    }
++}
++
++impl Div<M31> for KM31 {
++    type Output = Self;
++    fn div(self, rhs: M31) -> Self {
++        self * rhs.inverse()
++    }
++}
++
++impl Div<KM31> for M31 {
++    type Output = KM31;
++    #[allow(clippy::suspicious_arithmetic_impl)]
++    fn div(self, rhs: KM31) -> KM31 {
++        rhs.inverse() * self
++    }
++}
++
++impl From<M31> for KM31 {
++    fn from(x: M31) -> Self {
++        Self(x, M31::zero(), M31::zero())
++    }
++}
++
++impl AddAssign<M31> for KM31 {
++    fn add_assign(&mut self, rhs: M31) {
++        *self = *self + rhs;
++    }
++}
++
++impl SubAssign<M31> for KM31 {
++    fn sub_assign(&mut self, rhs: M31) {
++        *self = *self - rhs;
++    }
++}
++
++impl MulAssign<M31> for KM31 {
++    fn mul_assign(&mut self, rhs: M31) {
++        *self = *self * rhs;
++    }
++}
++
++impl DivAssign<M31> for KM31 {
++    fn div_assign(&mut self, rhs: M31) {
++        *self = *self / rhs;
++    }
++}
++
++impl Rem<M31> for KM31 {
++    type Output = Self;
++    fn rem(self, _rhs: M31) -> Self {
++        unimplemented!("Rem is not implemented for KM31");
++    }
++}
++
++impl RemAssign<M31> for KM31 {
++    fn rem_assign(&mut self, _rhs: M31) {
++        unimplemented!("RemAssign is not implemented for KM31");
++    }
++}
++
++impl Distribution<KM31> for StandardUniform {
++    fn sample<R: rand::Rng + ?Sized>(&self, rng: &mut R) -> KM31 {
++        KM31(rng.random(), rng.random(), rng.random())
++    }
++}
++
++impl TryInto<M31> for KM31 {
++    type Error = ();
++    fn try_into(self) -> Result<M31, Self::Error> {
++        if !self.1.is_zero() || !self.2.is_zero() {
++            return Err(());
++        }
++        Ok(self.0)
++    }
++}
++
++
++#[cfg(test)]
++mod tests {
++    use num_traits::One;
++    use rand::rngs::SmallRng;
++    use rand::{Rng, SeedableRng};
++
++    use super::KM31;
++    use crate::core::fields::FieldExpOps;
++    use crate::core::fields::m31::M31;
++
++    #[test]
++    fn km31_mul_matches_schoolbook_and_inverse() {
++        let mut rng = SmallRng::seed_from_u64(7);
++        for _ in 0..200 {
++            let a: KM31 = rng.random();
++            let b: KM31 = rng.random();
++            let w = M31::from(5u32);
++            let c0 = a.0 * b.0 + w * (a.1 * b.2 + a.2 * b.1);
++            let c1 = a.0 * b.1 + a.1 * b.0 + w * a.2 * b.2;
++            let c2 = a.0 * b.2 + a.1 * b.1 + a.2 * b.0;
++            assert_eq!(a * b, KM31(c0, c1, c2));
++            if a != KM31::default() {
++                assert_eq!(a * a.inverse(), KM31::one());
++            }
++        }
++    }
++}
+diff --git a/crates/stwo/src/core/fields/mod.rs b/crates/stwo/src/core/fields/mod.rs
+index 33f6e27..3169820 100644
+--- a/crates/stwo/src/core/fields/mod.rs
++++ b/crates/stwo/src/core/fields/mod.rs
+@@ -11,6 +11,7 @@ use std_shims::Vec;
+ use super::utils;
+ 
+ pub mod cm31;
++pub mod km31;
+ pub mod m31;
+ pub mod qm31;
+ 
+diff --git a/crates/stwo/src/core/fields/qm31.rs b/crates/stwo/src/core/fields/qm31.rs
+index e7a3d74..39a408e 100644
+--- a/crates/stwo/src/core/fields/qm31.rs
++++ b/crates/stwo/src/core/fields/qm31.rs
+@@ -1,168 +1,16 @@
+-use core::fmt::{Debug, Display};
+-use core::ops::{
+-    Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Rem, RemAssign, Sub, SubAssign,
+-};
+-
+-use serde::{Deserialize, Serialize};
+-
+-use super::{ComplexConjugate, FieldExpOps};
+-use crate::core::fields::cm31::CM31;
+-use crate::core::fields::m31::M31;
+-use crate::{impl_extension_field, impl_field};
+-
+-pub const P4: u128 = 21267647892944572736998860269687930881; // (2 ** 31 - 1) ** 4
+-pub const R: CM31 = CM31::from_u32_unchecked(2, 1);
+-
+-/// Extension field of CM31.
+-/// Equivalent to CM31\[x\] over (x^2 - 2 - i) as the irreducible polynomial.
+-/// Represented as ((a, b), (c, d)) of (a + bi) + (c + di)u.
+-#[derive(Copy, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+-pub struct QM31(pub CM31, pub CM31);
+-pub type SecureField = QM31;
+-
+-pub const SECURE_EXTENSION_DEGREE: usize =
+-    <SecureField as ExtensionOf<super::m31::BaseField>>::EXTENSION_DEGREE;
+-
+-impl_field!(QM31, P4);
+-impl_extension_field!(QM31, CM31);
+-
+-impl QM31 {
+-    pub const fn from_u32_unchecked(a: u32, b: u32, c: u32, d: u32) -> Self {
+-        Self(CM31::from_u32_unchecked(a, b), CM31::from_u32_unchecked(c, d))
+-    }
+-
+-    pub const fn from_m31(a: M31, b: M31, c: M31, d: M31) -> Self {
+-        Self(CM31::from_m31(a, b), CM31::from_m31(c, d))
+-    }
+-
+-    pub const fn from_m31_array(array: [M31; SECURE_EXTENSION_DEGREE]) -> Self {
+-        Self::from_m31(array[0], array[1], array[2], array[3])
+-    }
+-
+-    pub const fn to_m31_array(self) -> [M31; SECURE_EXTENSION_DEGREE] {
+-        [self.0.0, self.0.1, self.1.0, self.1.1]
+-    }
+-
+-    /// Returns the combined value, given the values of its composing base field polynomials at that
+-    /// point.
+-    pub fn from_partial_evals(evals: [Self; SECURE_EXTENSION_DEGREE]) -> Self {
+-        let mut res = evals[0];
+-        res += evals[1] * Self::from_u32_unchecked(0, 1, 0, 0);
+-        res += evals[2] * Self::from_u32_unchecked(0, 0, 1, 0);
+-        res += evals[3] * Self::from_u32_unchecked(0, 0, 0, 1);
+-        res
+-    }
+-
+-    // Note: Adding this as a Mul impl drives rust insane, and it tries to infer Qm31*Qm31 as
+-    // QM31*CM31.
+-    pub fn mul_cm31(self, rhs: CM31) -> Self {
+-        Self(self.0 * rhs, self.1 * rhs)
+-    }
+-}
+-
+-impl Display for QM31 {
+-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+-        write!(f, "({}) + ({})u", self.0, self.1)
+-    }
+-}
+-
+-impl Debug for QM31 {
+-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+-        write!(f, "({}) + ({})u", self.0, self.1)
+-    }
+-}
+-
+-impl Mul for QM31 {
+-    type Output = Self;
+-
+-    fn mul(self, rhs: Self) -> Self::Output {
+-        // (a + bu) * (c + du) = (ac + rbd) + (ad + bc)u.
+-        Self(self.0 * rhs.0 + R * self.1 * rhs.1, self.0 * rhs.1 + self.1 * rhs.0)
+-    }
+-}
+-
+-impl From<usize> for QM31 {
+-    fn from(value: usize) -> Self {
+-        M31::from(value).into()
+-    }
+-}
+-
+-impl From<u32> for QM31 {
+-    fn from(value: u32) -> Self {
+-        M31::from(value).into()
+-    }
+-}
+-
+-impl From<i32> for QM31 {
+-    fn from(value: i32) -> Self {
+-        M31::from(value).into()
+-    }
+-}
+-
+-impl TryInto<M31> for QM31 {
+-    type Error = ();
+-
+-    fn try_into(self) -> Result<M31, Self::Error> {
+-        if self.1 != CM31::zero() {
+-            return Err(());
+-        }
+-        self.0.try_into()
+-    }
+-}
+-
+-impl FieldExpOps for QM31 {
+-    fn inverse(&self) -> Self {
+-        assert!(!self.is_zero(), "0 has no inverse");
+-        // (a + bu)^-1 = (a - bu) / (a^2 - (2+i)b^2).
+-        let b2 = self.1.square();
+-        let ib2 = CM31(-b2.1, b2.0);
+-        let denom = self.0.square() - (b2 + b2 + ib2);
+-        let denom_inverse = denom.inverse();
+-        Self(self.0 * denom_inverse, -self.1 * denom_inverse)
+-    }
+-}
+-
+-#[cfg(test)]
+-#[macro_export]
+-macro_rules! qm31 {
+-    ($m0:expr, $m1:expr, $m2:expr, $m3:expr) => {{
+-        use $crate::core::fields::qm31::QM31;
+-        QM31::from_u32_unchecked($m0, $m1, $m2, $m3)
+-    }};
+-}
+-
+-#[cfg(test)]
+-mod tests {
+-    use num_traits::One;
+-
+-    use super::QM31;
+-    use crate::core::fields::FieldExpOps;
+-    use crate::core::fields::m31::P;
+-    use crate::m31;
+-
+-    #[test]
+-    fn test_inverse() {
+-        let qm = qm31!(1, 2, 3, 4);
+-        let qm_inv = qm.inverse();
+-        assert_eq!(qm * qm_inv, QM31::one());
+-    }
+-
+-    #[test]
+-    fn test_ops() {
+-        let qm0 = qm31!(1, 2, 3, 4);
+-        let qm1 = qm31!(4, 5, 6, 7);
+-        let m = m31!(8);
+-        let qm = QM31::from(m);
+-        let qm0_x_qm1 = qm31!(P - 71, 93, P - 16, 50);
+-
+-        assert_eq!(qm0 + qm1, qm31!(5, 7, 9, 11));
+-        assert_eq!(qm1 + m, qm1 + qm);
+-        assert_eq!(qm0 * qm1, qm0_x_qm1);
+-        assert_eq!(qm1 * m, qm1 * qm);
+-        assert_eq!(-qm0, qm31!(P - 1, P - 2, P - 3, P - 4));
+-        assert_eq!(qm0 - qm1, qm31!(P - 3, P - 3, P - 3, P - 3));
+-        assert_eq!(qm1 - m, qm1 - qm);
+-        assert_eq!(qm0_x_qm1 / qm1, qm31!(1, 2, 3, 4));
+-        assert_eq!(qm1 / m, qm1 / qm);
+-    }
+-}
++//! The secure field.
++//!
++//! By default this is `QM31 = CM31[u] / (u^2 - 2 - i)`. With the `m31_6` feature the type named
++//! [`QM31`] (and [`SecureField`]) is the degree-6 field `CM31[y] / (y^3 - 5) = K[i]`, with
++//! `K = M31[y] / (y^3 - 5)` (see [`super::km31`]). In both cases an element is stored as
++//! `a + b * t` with `a, b` in the subfield [`SecureSubField`] fixed by the field's involution
++//! (`t = u` for QM31, `t = i` for M31^6), which is what the circle DEEP quotients use.
++//! The feature is not additive: it changes the proof format and transcript.
++#[cfg(not(feature = "m31_6"))]
++#[path = "qm31_quartic.rs"]
++mod imp;
++#[cfg(feature = "m31_6")]
++#[path = "qm31_sextic.rs"]
++mod imp;
++
++pub use imp::*;
+diff --git a/crates/stwo/src/core/fields/qm31_quartic.rs b/crates/stwo/src/core/fields/qm31_quartic.rs
+new file mode 100644
+index 0000000..3e6c8ee
+--- /dev/null
++++ b/crates/stwo/src/core/fields/qm31_quartic.rs
+@@ -0,0 +1,170 @@
++use core::fmt::{Debug, Display};
++use core::ops::{
++    Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Rem, RemAssign, Sub, SubAssign,
++};
++
++use serde::{Deserialize, Serialize};
++
++use super::super::{ComplexConjugate, FieldExpOps};
++use crate::core::fields::cm31::CM31;
++use crate::core::fields::m31::M31;
++use crate::{impl_extension_field, impl_field};
++
++pub const P4: u128 = 21267647892944572736998860269687930881; // (2 ** 31 - 1) ** 4
++pub const R: CM31 = CM31::from_u32_unchecked(2, 1);
++
++/// Extension field of CM31.
++/// Equivalent to CM31\[x\] over (x^2 - 2 - i) as the irreducible polynomial.
++/// Represented as ((a, b), (c, d)) of (a + bi) + (c + di)u.
++#[derive(Copy, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
++pub struct QM31(pub CM31, pub CM31);
++pub type SecureField = QM31;
++/// The subfield fixed by the involution of [SecureField] (`u -> -u`).
++pub type SecureSubField = CM31;
++
++pub const SECURE_EXTENSION_DEGREE: usize =
++    <SecureField as ExtensionOf<super::super::m31::BaseField>>::EXTENSION_DEGREE;
++
++impl_field!(QM31, P4);
++impl_extension_field!(QM31, CM31);
++
++impl QM31 {
++    pub const fn from_u32_unchecked(a: u32, b: u32, c: u32, d: u32) -> Self {
++        Self(CM31::from_u32_unchecked(a, b), CM31::from_u32_unchecked(c, d))
++    }
++
++    pub const fn from_m31(a: M31, b: M31, c: M31, d: M31) -> Self {
++        Self(CM31::from_m31(a, b), CM31::from_m31(c, d))
++    }
++
++    pub const fn from_m31_array(array: [M31; SECURE_EXTENSION_DEGREE]) -> Self {
++        Self::from_m31(array[0], array[1], array[2], array[3])
++    }
++
++    pub const fn to_m31_array(self) -> [M31; SECURE_EXTENSION_DEGREE] {
++        [self.0.0, self.0.1, self.1.0, self.1.1]
++    }
++
++    /// Returns the combined value, given the values of its composing base field polynomials at that
++    /// point.
++    pub fn from_partial_evals(evals: [Self; SECURE_EXTENSION_DEGREE]) -> Self {
++        let mut res = evals[0];
++        res += evals[1] * Self::from_u32_unchecked(0, 1, 0, 0);
++        res += evals[2] * Self::from_u32_unchecked(0, 0, 1, 0);
++        res += evals[3] * Self::from_u32_unchecked(0, 0, 0, 1);
++        res
++    }
++
++    // Note: Adding this as a Mul impl drives rust insane, and it tries to infer Qm31*Qm31 as
++    // QM31*CM31.
++    pub fn mul_cm31(self, rhs: CM31) -> Self {
++        Self(self.0 * rhs, self.1 * rhs)
++    }
++}
++
++impl Display for QM31 {
++    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
++        write!(f, "({}) + ({})u", self.0, self.1)
++    }
++}
++
++impl Debug for QM31 {
++    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
++        write!(f, "({}) + ({})u", self.0, self.1)
++    }
++}
++
++impl Mul for QM31 {
++    type Output = Self;
++
++    fn mul(self, rhs: Self) -> Self::Output {
++        // (a + bu) * (c + du) = (ac + rbd) + (ad + bc)u.
++        Self(self.0 * rhs.0 + R * self.1 * rhs.1, self.0 * rhs.1 + self.1 * rhs.0)
++    }
++}
++
++impl From<usize> for QM31 {
++    fn from(value: usize) -> Self {
++        M31::from(value).into()
++    }
++}
++
++impl From<u32> for QM31 {
++    fn from(value: u32) -> Self {
++        M31::from(value).into()
++    }
++}
++
++impl From<i32> for QM31 {
++    fn from(value: i32) -> Self {
++        M31::from(value).into()
++    }
++}
++
++impl TryInto<M31> for QM31 {
++    type Error = ();
++
++    fn try_into(self) -> Result<M31, Self::Error> {
++        if self.1 != CM31::zero() {
++            return Err(());
++        }
++        self.0.try_into()
++    }
++}
++
++impl FieldExpOps for QM31 {
++    fn inverse(&self) -> Self {
++        assert!(!self.is_zero(), "0 has no inverse");
++        // (a + bu)^-1 = (a - bu) / (a^2 - (2+i)b^2).
++        let b2 = self.1.square();
++        let ib2 = CM31(-b2.1, b2.0);
++        let denom = self.0.square() - (b2 + b2 + ib2);
++        let denom_inverse = denom.inverse();
++        Self(self.0 * denom_inverse, -self.1 * denom_inverse)
++    }
++}
++
++#[cfg(test)]
++#[macro_export]
++macro_rules! qm31 {
++    ($m0:expr, $m1:expr, $m2:expr, $m3:expr) => {{
++        use $crate::core::fields::qm31::QM31;
++        QM31::from_u32_unchecked($m0, $m1, $m2, $m3)
++    }};
++}
++
++#[cfg(test)]
++mod tests {
++    use num_traits::One;
++
++    use super::QM31;
++    use crate::core::fields::FieldExpOps;
++    use crate::core::fields::m31::P;
++    use crate::m31;
++
++    #[test]
++    fn test_inverse() {
++        let qm = qm31!(1, 2, 3, 4);
++        let qm_inv = qm.inverse();
++        assert_eq!(qm * qm_inv, QM31::one());
++    }
++
++    #[test]
++    fn test_ops() {
++        let qm0 = qm31!(1, 2, 3, 4);
++        let qm1 = qm31!(4, 5, 6, 7);
++        let m = m31!(8);
++        let qm = QM31::from(m);
++        let qm0_x_qm1 = qm31!(P - 71, 93, P - 16, 50);
++
++        assert_eq!(qm0 + qm1, qm31!(5, 7, 9, 11));
++        assert_eq!(qm1 + m, qm1 + qm);
++        assert_eq!(qm0 * qm1, qm0_x_qm1);
++        assert_eq!(qm1 * m, qm1 * qm);
++        assert_eq!(-qm0, qm31!(P - 1, P - 2, P - 3, P - 4));
++        assert_eq!(qm0 - qm1, qm31!(P - 3, P - 3, P - 3, P - 3));
++        assert_eq!(qm1 - m, qm1 - qm);
++        assert_eq!(qm0_x_qm1 / qm1, qm31!(1, 2, 3, 4));
++        assert_eq!(qm1 / m, qm1 / qm);
++    }
++}
+diff --git a/crates/stwo/src/core/fields/qm31_sextic.rs b/crates/stwo/src/core/fields/qm31_sextic.rs
+new file mode 100644
+index 0000000..c0b01f3
+--- /dev/null
++++ b/crates/stwo/src/core/fields/qm31_sextic.rs
+@@ -0,0 +1,174 @@
++//! M31^6 secure field (cargo feature `m31_6`).
++//!
++//! `QM31` here names the degree-6 extension `CM31[y] / (y^3 - 5) = K[i] / (i^2 + 1)` with
++//! `K = M31[y] / (y^3 - 5)` ([KM31]). An element is `a + b i` with `a, b` in `K`; its M31
++//! coordinates are `[a.0, a.1, a.2, b.0, b.1, b.2]`. The involution `i -> -i` (the
++//! `p^3`-Frobenius, fixing `K`) is [ComplexConjugate], used by the circle DEEP quotients exactly as
++//! `u -> -u` is used for the quartic field.
++use core::fmt::{Debug, Display};
++use core::ops::{
++    Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Rem, RemAssign, Sub, SubAssign,
++};
++
++use serde::{Deserialize, Serialize};
++
++use super::super::{ComplexConjugate, FieldExpOps};
++use crate::core::fields::km31::KM31;
++use crate::core::fields::m31::M31;
++use crate::{impl_extension_field, impl_field};
++
++/// Unused placeholder for the field-size argument of `impl_field!` (p^6 does not fit in u128).
++#[allow(dead_code)]
++const P6_PLACEHOLDER: u128 = 0;
++
++/// The degree-6 secure field. See the module docs.
++#[derive(Copy, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
++pub struct QM31(pub KM31, pub KM31);
++pub type SecureField = QM31;
++/// The subfield fixed by the involution of [SecureField] (`i -> -i`).
++pub type SecureSubField = KM31;
++
++pub const SECURE_EXTENSION_DEGREE: usize =
++    <SecureField as super::super::ExtensionOf<super::super::m31::BaseField>>::EXTENSION_DEGREE;
++
++impl_field!(QM31, P6_PLACEHOLDER);
++impl_extension_field!(QM31, KM31);
++
++impl QM31 {
++    pub const fn from_u32_unchecked(a: u32, b: u32, c: u32, d: u32, e: u32, f: u32) -> Self {
++        Self(KM31::from_u32_unchecked(a, b, c), KM31::from_u32_unchecked(d, e, f))
++    }
++
++    pub const fn from_m31(a: M31, b: M31, c: M31, d: M31, e: M31, f: M31) -> Self {
++        Self(KM31::from_m31(a, b, c), KM31::from_m31(d, e, f))
++    }
++
++    pub const fn from_m31_array(array: [M31; SECURE_EXTENSION_DEGREE]) -> Self {
++        Self::from_m31(array[0], array[1], array[2], array[3], array[4], array[5])
++    }
++
++    pub const fn to_m31_array(self) -> [M31; SECURE_EXTENSION_DEGREE] {
++        [self.0.0, self.0.1, self.0.2, self.1.0, self.1.1, self.1.2]
++    }
++
++    /// The `k`-th basis element (the M31 coordinate `k` set to 1).
++    pub const fn basis(k: usize) -> Self {
++        let mut a = [M31::from_u32_unchecked(0); SECURE_EXTENSION_DEGREE];
++        a[k] = M31::from_u32_unchecked(1);
++        Self::from_m31_array(a)
++    }
++
++    /// Returns the combined value, given the values of its composing base field polynomials at that
++    /// point.
++    pub fn from_partial_evals(evals: [Self; SECURE_EXTENSION_DEGREE]) -> Self {
++        let mut res = evals[0];
++        for (k, e) in evals.iter().enumerate().skip(1) {
++            res += *e * Self::basis(k);
++        }
++        res
++    }
++
++    /// Multiplication by an element of the subfield `K`.
++    pub fn mul_cm31(self, rhs: KM31) -> Self {
++        Self(self.0 * rhs, self.1 * rhs)
++    }
++}
++
++impl Display for QM31 {
++    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
++        write!(f, "({}) + ({})i", self.0, self.1)
++    }
++}
++
++impl Debug for QM31 {
++    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
++        write!(f, "({}) + ({})i", self.0, self.1)
++    }
++}
++
++impl Mul for QM31 {
++    type Output = Self;
++
++    fn mul(self, rhs: Self) -> Self::Output {
++        // (a + bi) * (c + di) = (ac - bd) + ((a + b)(c + d) - ac - bd)i.
++        let ac = self.0 * rhs.0;
++        let bd = self.1 * rhs.1;
++        let s = (self.0 + self.1) * (rhs.0 + rhs.1);
++        Self(ac - bd, s - ac - bd)
++    }
++}
++
++impl From<usize> for QM31 {
++    fn from(value: usize) -> Self {
++        M31::from(value).into()
++    }
++}
++
++impl From<u32> for QM31 {
++    fn from(value: u32) -> Self {
++        M31::from(value).into()
++    }
++}
++
++impl From<i32> for QM31 {
++    fn from(value: i32) -> Self {
++        M31::from(value).into()
++    }
++}
++
++impl TryInto<M31> for QM31 {
++    type Error = ();
++
++    fn try_into(self) -> Result<M31, Self::Error> {
++        if self.1 != KM31::zero() {
++            return Err(());
++        }
++        self.0.try_into()
++    }
++}
++
++impl FieldExpOps for QM31 {
++    fn inverse(&self) -> Self {
++        assert!(!self.is_zero(), "0 has no inverse");
++        // (a + bi)^-1 = (a - bi) / (a^2 + b^2).
++        let denom_inverse = (self.0.square() + self.1.square()).inverse();
++        Self(self.0 * denom_inverse, -self.1 * denom_inverse)
++    }
++}
++
++/// Test helper: 4 arguments are padded with zeros (quartic test vectors do not carry over), 6
++/// arguments give the full element.
++#[cfg(test)]
++#[macro_export]
++macro_rules! qm31 {
++    ($m0:expr, $m1:expr, $m2:expr, $m3:expr) => {{
++        use $crate::core::fields::qm31::QM31;
++        QM31::from_u32_unchecked($m0, $m1, $m2, $m3, 0, 0)
++    }};
++    ($m0:expr, $m1:expr, $m2:expr, $m3:expr, $m4:expr, $m5:expr) => {{
++        use $crate::core::fields::qm31::QM31;
++        QM31::from_u32_unchecked($m0, $m1, $m2, $m3, $m4, $m5)
++    }};
++}
++
++#[cfg(test)]
++mod tests {
++    use num_traits::One;
++    use rand::rngs::SmallRng;
++    use rand::{Rng, SeedableRng};
++
++    use super::QM31;
++    use crate::core::fields::{ComplexConjugate, FieldExpOps};
++
++    #[test]
++    fn m31_6_inverse_and_conjugate() {
++        let mut rng = SmallRng::seed_from_u64(1);
++        for _ in 0..200 {
++            let a: QM31 = rng.random();
++            let b: QM31 = rng.random();
++            assert_eq!(a * a.inverse(), QM31::one());
++            assert_eq!((a * b).complex_conjugate(), a.complex_conjugate() * b.complex_conjugate());
++            assert_eq!((a + b) * b, a * b + b * b);
++        }
++    }
++}
+diff --git a/crates/stwo/src/core/fri.rs b/crates/stwo/src/core/fri.rs
+index 6475145..870dabc 100644
+--- a/crates/stwo/src/core/fri.rs
++++ b/crates/stwo/src/core/fri.rs
+@@ -106,6 +106,17 @@ impl<MC: MerkleChannel> FriVerifier<MC> {
+         column_bound: CirclePolyDegreeBound,
+     ) -> Result<Self, FriVerificationError> {
+         MC::mix_root(channel, proof.first_layer.commitment);
++        // Optional per-round proof of work before every folding challenge.
++        #[cfg(feature = "std")]
++        let mut fold_round = 0usize;
++        #[cfg(feature = "std")]
++        let mut round_pow = |channel: &mut MC::C| {
++            let ok = crate::core::round_pow::verify_round(channel, crate::core::round_pow::fold_bits(fold_round));
++            fold_round += 1;
++            if ok { Ok(()) } else { Err(FriVerificationError::RoundProofOfWork) }
++        };
++        #[cfg(feature = "std")]
++        round_pow(channel)?;
+ 
+         let column_commitment_domain =
+             CanonicCoset::new(column_bound.log_degree_bound + config.log_blowup_factor)
+@@ -133,6 +144,8 @@ impl<MC: MerkleChannel> FriVerifier<MC> {
+         let n_inner_layers = proof.inner_layers.len();
+         for (layer_index, proof) in proof.inner_layers.into_iter().enumerate() {
+             MC::mix_root(channel, proof.commitment);
++            #[cfg(feature = "std")]
++            round_pow(channel)?;
+ 
+             // Compute the folding step.
+             let is_last = layer_index == n_inner_layers - 1;
+@@ -305,6 +318,8 @@ pub enum FriVerificationError {
+     LastLayerDegreeInvalid,
+     #[error("evaluations in the last layer are invalid")]
+     LastLayerEvaluationsInvalid,
++    #[error("invalid per-round proof of work before a folding challenge")]
++    RoundProofOfWork,
+ }
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+@@ -1126,9 +1141,9 @@ mod tests {
+         const N_FOLDS: usize = 3;
+         let mut domain = LineDomain::new(Coset::new(CirclePointIndex::generator(), N_FOLDS as u32));
+         let mut eval: Vec<_> = (0..1 << N_FOLDS)
+-            .map(|i| SecureField::from_m31(m31!(i), m31!(i), m31!(i), m31!(i)))
++            .map(|i| SecureField::from_m31_array([m31!(i); crate::core::fields::qm31::SECURE_EXTENSION_DEGREE]))
+             .collect();
+-        let alpha = SecureField::from_m31(m31!(9), m31!(8), m31!(7), m31!(6));
++        let alpha = SecureField::from_m31_array(std::array::from_fn(|k| m31!(9 - k as u32)));
+         let actual_value = fold_coset(eval.clone(), domain, alpha);
+ 
+         let mut random_pow = alpha;
+diff --git a/crates/stwo/src/core/mod.rs b/crates/stwo/src/core/mod.rs
+index 72c5b30..3f9e7e4 100644
+--- a/crates/stwo/src/core/mod.rs
++++ b/crates/stwo/src/core/mod.rs
+@@ -15,6 +15,7 @@ pub mod poly;
+ pub mod proof;
+ pub mod proof_of_work;
+ pub mod queries;
++pub mod round_pow;
+ #[cfg(all(test, feature = "prover"))]
+ pub mod test_utils;
+ pub mod utils;
+diff --git a/crates/stwo/src/core/pcs/mod.rs b/crates/stwo/src/core/pcs/mod.rs
+index 75459cd..58def57 100644
+--- a/crates/stwo/src/core/pcs/mod.rs
++++ b/crates/stwo/src/core/pcs/mod.rs
+@@ -51,6 +51,7 @@ impl PcsConfig {
+         let FriConfig { log_blowup_factor, n_queries, log_last_layer_degree_bound, fold_step } =
+             fri_config;
+ 
++        #[cfg(not(feature = "m31_6"))]
+         channel.mix_felts(&[
+             SecureField::from_u32_unchecked(
+                 *pow_bits,
+@@ -60,6 +61,16 @@ impl PcsConfig {
+             ),
+             SecureField::from_u32_unchecked(*fold_step, *min_lifting_log_size, 0, 0),
+         ]);
++        // M31^6: the same six words in one secure felt.
++        #[cfg(feature = "m31_6")]
++        channel.mix_felts(&[SecureField::from_u32_unchecked(
++            *pow_bits,
++            *log_blowup_factor,
++            *n_queries as u32,
++            *log_last_layer_degree_bound,
++            *fold_step,
++            *min_lifting_log_size,
++        )]);
+     }
+ }
+ 
+diff --git a/crates/stwo/src/core/pcs/quotients.rs b/crates/stwo/src/core/pcs/quotients.rs
+index a4511f6..f4371c5 100644
+--- a/crates/stwo/src/core/pcs/quotients.rs
++++ b/crates/stwo/src/core/pcs/quotients.rs
+@@ -10,7 +10,7 @@ use crate::core::ColumnVec;
+ use crate::core::circle::CirclePoint;
+ use crate::core::constraints::complex_conjugate_line_coeffs;
+ use crate::core::fields::FieldExpOps;
+-use crate::core::fields::cm31::CM31;
++use crate::core::fields::qm31::SecureSubField;
+ use crate::core::fields::m31::{BaseField, M31};
+ use crate::core::fields::qm31::SecureField;
+ use crate::core::fri::{FriProof, FriProofAux};
+@@ -232,7 +232,7 @@ pub fn column_line_coeffs(
+ pub fn denominator_inverses(
+     sample_points: &[CirclePoint<SecureField>],
+     domain_point: CirclePoint<M31>,
+-) -> Vec<CM31> {
++) -> Vec<SecureSubField> {
+     let mut denominators = Vec::new();
+ 
+     // To find the equation of the line through P and P̄: a point Q = (qₓ, qᵧ) is on the line iff P -
+@@ -251,7 +251,7 @@ pub fn denominator_inverses(
+         denominators.push((prx - domain_point.x) * piy - (pry - domain_point.y) * pix);
+     }
+ 
+-    CM31::batch_inverse(&denominators)
++    SecureSubField::batch_inverse(&denominators)
+ }
+ 
+ pub fn quotient_constants(sample_batches: &[ColumnSampleBatch]) -> QuotientConstants {
+diff --git a/crates/stwo/src/core/pcs/verifier.rs b/crates/stwo/src/core/pcs/verifier.rs
+index 1994a30..f16b1a1 100644
+--- a/crates/stwo/src/core/pcs/verifier.rs
++++ b/crates/stwo/src/core/pcs/verifier.rs
+@@ -61,6 +61,10 @@ impl<MC: MerkleChannel> CommitmentSchemeVerifier<MC> {
+         channel: &mut MC::C,
+     ) -> Result<(), VerificationError> {
+         channel.mix_felts(&proof.sampled_values.clone().flatten_cols());
++        #[cfg(feature = "std")]
++        if !crate::core::round_pow::verify_round(channel, crate::core::round_pow::batch_bits()) {
++            return Err(VerificationError::ProofOfWork);
++        }
+         let random_coeff = channel.draw_secure_felt();
+         let lifting_log_size = self.trees.last().unwrap().height;
+         let bound =
+diff --git a/crates/stwo/src/core/round_pow.rs b/crates/stwo/src/core/round_pow.rs
+new file mode 100644
+index 0000000..f85b3aa
+--- /dev/null
++++ b/crates/stwo/src/core/round_pow.rs
+@@ -0,0 +1,75 @@
++//! Optional per-round proof of work (S-two whitepaper §5.4): before the OODS point, before the FRI
++//! batching coefficient and before every FRI folding challenge. Experimental, configured at run time
++//! (`set_bits`); with all bits zero (the default) nothing is ground or mixed and the transcript is
++//! unchanged. The prover records the nonces in order (`take_recorded`); a verifier reads them back
++//! with `set_nonces` / `nonce`.
++#![cfg(feature = "std")]
++use std::sync::Mutex;
++use std::vec::Vec;
++
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct RoundPowBits {
++    pub oods: u32,
++    pub batch: u32,
++    /// One entry per FRI folding challenge (missing entries are zero).
++    pub folds: Vec<u32>,
++}
++
++static BITS: Mutex<Option<RoundPowBits>> = Mutex::new(None);
++static RECORDED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
++static NONCES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
++static CURSOR: Mutex<usize> = Mutex::new(0);
++
++pub fn set_bits(bits: Option<RoundPowBits>) {
++    *BITS.lock().unwrap() = bits;
++}
++pub fn bits() -> RoundPowBits {
++    BITS.lock().unwrap().clone().unwrap_or_default()
++}
++pub fn oods_bits() -> u32 {
++    bits().oods
++}
++pub fn batch_bits() -> u32 {
++    bits().batch
++}
++pub fn fold_bits(i: usize) -> u32 {
++    bits().folds.get(i).copied().unwrap_or(0)
++}
++/// Rounds in transcript order: OODS, batch, folds.
++pub fn round_bits_in_order() -> Vec<u32> {
++    let b = bits();
++    [b.oods, b.batch].into_iter().chain(b.folds).collect()
++}
++pub fn record(nonce: u64) {
++    RECORDED.lock().unwrap().push(nonce);
++}
++pub fn take_recorded() -> Vec<u64> {
++    std::mem::take(&mut *RECORDED.lock().unwrap())
++}
++pub fn set_nonces(nonces: Vec<u64>) {
++    *NONCES.lock().unwrap() = nonces;
++    *CURSOR.lock().unwrap() = 0;
++}
++/// The i-th recorded nonce among the rounds with nonzero bits (transcript order).
++pub fn nonce(i: usize) -> u64 {
++    NONCES.lock().unwrap()[i]
++}
++
++/// Verifier side of one round: with `bits > 0`, takes the next nonce set by `set_nonces`, checks it
++/// against the channel and mixes it (mirrors `prover::round_pow::grind_round`). False on a missing
++/// or invalid nonce.
++pub fn verify_round<C: crate::core::channel::Channel>(channel: &mut C, bits: u32) -> bool {
++    if bits == 0 {
++        return true;
++    }
++    let mut cursor = CURSOR.lock().unwrap();
++    let Some(&nonce) = NONCES.lock().unwrap().get(*cursor) else {
++        return false;
++    };
++    *cursor += 1;
++    if !channel.verify_pow_nonce(bits, nonce) {
++        return false;
++    }
++    channel.mix_u64(nonce);
++    true
++}
+diff --git a/crates/stwo/src/core/verifier.rs b/crates/stwo/src/core/verifier.rs
+index b73b256..0743055 100644
+--- a/crates/stwo/src/core/verifier.rs
++++ b/crates/stwo/src/core/verifier.rs
+@@ -74,7 +74,11 @@ pub fn verify_ex<MC: MerkleChannel>(
+         channel,
+     );
+ 
+-    // Draw OODS point.
++    // Draw OODS point (after the optional per-round proof of work).
++    #[cfg(feature = "std")]
++    if !crate::core::round_pow::verify_round(channel, crate::core::round_pow::oods_bits()) {
++        return Err(VerificationError::ProofOfWork);
++    }
+     let oods_point = CirclePoint::<SecureField>::get_random_point(channel);
+     // Get mask sample points relative to oods point.
+     let mut sample_points =
+diff --git a/crates/stwo/src/prover/backend/cpu/fri.rs b/crates/stwo/src/prover/backend/cpu/fri.rs
+index d59790b..bd84f93 100644
+--- a/crates/stwo/src/prover/backend/cpu/fri.rs
++++ b/crates/stwo/src/prover/backend/cpu/fri.rs
+@@ -175,12 +175,7 @@ mod tests {
+             let poly = CpuCirclePoly::new(coeffs);
+             let values = poly.evaluate(domain);
+             let secure_column = SecureColumnByCoords {
+-                columns: [
+-                    values.values.clone(),
+-                    values.values.clone(),
+-                    values.values.clone(),
+-                    values.values.clone(),
+-                ],
++                columns: std::array::from_fn(|_| values.values.clone()),
+             };
+             let secure_eval = SecureEvaluation::<CpuBackend, BitReversedOrder>::new(
+                 domain,
+diff --git a/crates/stwo/src/prover/backend/simd/accumulation.rs b/crates/stwo/src/prover/backend/simd/accumulation.rs
+index 057d6f2..822912f 100644
+--- a/crates/stwo/src/prover/backend/simd/accumulation.rs
++++ b/crates/stwo/src/prover/backend/simd/accumulation.rs
+@@ -56,9 +56,9 @@ impl AccumulationOps for SimdBackend {
+             let log_ratio = col.len().ilog2() - prev.len().ilog2();
+             for i in 0..col.len() >> LOG_N_LANES {
+                 unsafe {
+-                    let packed_before_lift: [PackedM31; 4] =
++                    let packed_before_lift: [PackedM31; crate::core::fields::qm31::SECURE_EXTENSION_DEGREE] =
+                         prev.packed_at(i >> log_ratio).into_packed_m31s();
+-                    let packed_after_lift: [PackedM31; 4] = std::array::from_fn(|j| {
++                    let packed_after_lift: [PackedM31; crate::core::fields::qm31::SECURE_EXTENSION_DEGREE] = std::array::from_fn(|j| {
+                         PackedM31::from_simd_unchecked(to_lifted_simd(
+                             packed_before_lift[j].into_simd(),
+                             log_ratio,
+diff --git a/crates/stwo/src/prover/backend/simd/blake2s_lifted.rs b/crates/stwo/src/prover/backend/simd/blake2s_lifted.rs
+index 032845d..df33324 100644
+--- a/crates/stwo/src/prover/backend/simd/blake2s_lifted.rs
++++ b/crates/stwo/src/prover/backend/simd/blake2s_lifted.rs
+@@ -293,7 +293,7 @@ impl PackLeavesOps for SimdBackend {
+                 // The index in the input vector corresponding to `row`.
+                 let source_row_start = (output_packed_len_floor * N_LANES + row) * PACKED_LEAF_SIZE;
+                 for offset in 0..PACKED_LEAF_SIZE {
+-                    let coords: [BaseField; 4] =
++                    let coords: [BaseField; SECURE_EXTENSION_DEGREE] =
+                         core::array::from_fn(|i| values[i].at(source_row_start + offset));
+                     for coord in 0..SECURE_EXTENSION_DEGREE {
+                         tail_columns[coord + offset * SECURE_EXTENSION_DEGREE][row] = coords[coord];
+diff --git a/crates/stwo/src/prover/backend/simd/column.rs b/crates/stwo/src/prover/backend/simd/column.rs
+index c421a10..6c67810 100644
+--- a/crates/stwo/src/prover/backend/simd/column.rs
++++ b/crates/stwo/src/prover/backend/simd/column.rs
+@@ -3,7 +3,7 @@ use std::{array, mem};
+ 
+ use bytemuck::allocation::cast_vec;
+ use bytemuck::{Zeroable, cast_slice, cast_slice_mut};
+-use itertools::{Itertools, izip};
++use itertools::Itertools;
+ use num_traits::Zero;
+ #[cfg(feature = "parallel")]
+ use rayon::prelude::*;
+@@ -351,27 +351,16 @@ impl<'a> SecureColumnByCoordsMutSlice<'a> {
+     ///
+     /// `vec_index` must be a valid index.
+     pub unsafe fn packed_at(&self, vec_index: usize) -> PackedSecureField {
+-        PackedQM31([
+-            PackedCM31([
+-                *self.0[0].0.get_unchecked(vec_index),
+-                *self.0[1].0.get_unchecked(vec_index),
+-            ]),
+-            PackedCM31([
+-                *self.0[2].0.get_unchecked(vec_index),
+-                *self.0[3].0.get_unchecked(vec_index),
+-            ]),
+-        ])
++        PackedQM31::from_packed_m31s(std::array::from_fn(|k| *self.0[k].0.get_unchecked(vec_index)))
+     }
+ 
+     /// # Safety
+     ///
+     /// `vec_index` must be a valid index.
+     pub unsafe fn set_packed(&mut self, vec_index: usize, value: PackedSecureField) {
+-        let PackedQM31([PackedCM31([a, b]), PackedCM31([c, d])]) = value;
+-        *self.0[0].0.get_unchecked_mut(vec_index) = a;
+-        *self.0[1].0.get_unchecked_mut(vec_index) = b;
+-        *self.0[2].0.get_unchecked_mut(vec_index) = c;
+-        *self.0[3].0.get_unchecked_mut(vec_index) = d;
++        for (k, coord) in value.into_packed_m31s().into_iter().enumerate() {
++            *self.0[k].0.get_unchecked_mut(vec_index) = coord;
++        }
+     }
+ 
+     /// # Safety
+@@ -400,16 +389,7 @@ impl<'a> SecureColumnByCoordsSlice<'a> {
+     ///
+     /// `vec_index` must be a valid index.
+     pub unsafe fn packed_at(&self, vec_index: usize) -> PackedSecureField {
+-        PackedQM31([
+-            PackedCM31([
+-                *self.0[0].0.get_unchecked(vec_index),
+-                *self.0[1].0.get_unchecked(vec_index),
+-            ]),
+-            PackedCM31([
+-                *self.0[2].0.get_unchecked(vec_index),
+-                *self.0[3].0.get_unchecked(vec_index),
+-            ]),
+-        ])
++        PackedQM31::from_packed_m31s(std::array::from_fn(|k| *self.0[k].0.get_unchecked(vec_index)))
+     }
+ }
+ 
+@@ -432,11 +412,9 @@ impl VeryPackedSecureColumnByCoordsMutSlice<'_> {
+     ///
+     /// `vec_index` must be a valid index.
+     pub unsafe fn set_packed(&mut self, vec_index: usize, value: VeryPackedSecureField) {
+-        let [a, b, c, d] = value.into_very_packed_m31s();
+-        *self.0[0].0.get_unchecked_mut(vec_index) = a;
+-        *self.0[1].0.get_unchecked_mut(vec_index) = b;
+-        *self.0[2].0.get_unchecked_mut(vec_index) = c;
+-        *self.0[3].0.get_unchecked_mut(vec_index) = d;
++        for (k, coord) in value.into_very_packed_m31s().into_iter().enumerate() {
++            *self.0[k].0.get_unchecked_mut(vec_index) = coord;
++        }
+     }
+ }
+ 
+@@ -449,38 +427,24 @@ impl SecureColumnByCoords<SimdBackend> {
+     ///
+     /// `vec_index` must be a valid index.
+     pub unsafe fn packed_at(&self, vec_index: usize) -> PackedSecureField {
+-        PackedQM31([
+-            PackedCM31([
+-                *self.columns[0].data.get_unchecked(vec_index),
+-                *self.columns[1].data.get_unchecked(vec_index),
+-            ]),
+-            PackedCM31([
+-                *self.columns[2].data.get_unchecked(vec_index),
+-                *self.columns[3].data.get_unchecked(vec_index),
+-            ]),
+-        ])
++        PackedQM31::from_packed_m31s(std::array::from_fn(|k| *self.columns[k].data.get_unchecked(vec_index)))
+     }
+ 
+     /// # Safety
+     ///
+     /// `vec_index` must be a valid index.
+     pub unsafe fn set_packed(&mut self, vec_index: usize, value: PackedSecureField) {
+-        let PackedQM31([PackedCM31([a, b]), PackedCM31([c, d])]) = value;
+-        *self.columns[0].data.get_unchecked_mut(vec_index) = a;
+-        *self.columns[1].data.get_unchecked_mut(vec_index) = b;
+-        *self.columns[2].data.get_unchecked_mut(vec_index) = c;
+-        *self.columns[3].data.get_unchecked_mut(vec_index) = d;
++        for (k, coord) in value.into_packed_m31s().into_iter().enumerate() {
++            *self.columns[k].data.get_unchecked_mut(vec_index) = coord;
++        }
+     }
+ 
+     pub fn to_vec(&self) -> Vec<SecureField> {
+-        izip!(
+-            self.columns[0].to_cpu(),
+-            self.columns[1].to_cpu(),
+-            self.columns[2].to_cpu(),
+-            self.columns[3].to_cpu(),
+-        )
+-        .map(|(a, b, c, d)| SecureField::from_m31_array([a, b, c, d]))
+-        .collect()
++        let cols: [Vec<BaseField>; SECURE_EXTENSION_DEGREE] =
++            std::array::from_fn(|k| self.columns[k].to_cpu());
++        (0..cols[0].len())
++            .map(|i| SecureField::from_m31_array(std::array::from_fn(|k| cols[k][i])))
++            .collect()
+     }
+ 
+     /// Returns a vector of `SecureColumnByCoordsMutSlice`s, each mutably owning
+@@ -490,9 +454,9 @@ impl SecureColumnByCoords<SimdBackend> {
+         &mut self,
+         chunk_size: usize,
+     ) -> impl ExactSizeIterator<Item = SecureColumnByCoordsMutSlice<'_>> {
+-        let [a, b, c, d] =
+-            self.columns.get_disjoint_mut([0, 1, 2, 3]).unwrap().map(|x| x.chunks_mut(chunk_size));
+-        izip!(a, b, c, d).map(|(a, b, c, d)| SecureColumnByCoordsMutSlice([a, b, c, d]))
++        let mut iters = self.columns.each_mut().map(|x| x.chunks_mut(chunk_size).into_iter());
++        let n = iters[0].len();
++        (0..n).map(move |_| SecureColumnByCoordsMutSlice(iters.each_mut().map(|it| it.next().unwrap())))
+     }
+ 
+     #[cfg(feature = "parallel")]
+@@ -500,20 +464,8 @@ impl SecureColumnByCoords<SimdBackend> {
+         &mut self,
+         chunk_size: usize,
+     ) -> impl IndexedParallelIterator<Item = SecureColumnByCoordsMutSlice<'_>> {
+-        let [a, b, c, d] = &mut self.columns;
+-        a.data
+-            .par_chunks_mut(chunk_size)
+-            .zip(b.data.par_chunks_mut(chunk_size))
+-            .zip(c.data.par_chunks_mut(chunk_size))
+-            .zip(d.data.par_chunks_mut(chunk_size))
+-            .map(|(((a, b), c), d)| {
+-                SecureColumnByCoordsMutSlice([
+-                    BaseColumnMutSlice(a),
+-                    BaseColumnMutSlice(b),
+-                    BaseColumnMutSlice(c),
+-                    BaseColumnMutSlice(d),
+-                ])
+-            })
++        let chunks: Vec<SecureColumnByCoordsMutSlice<'_>> = self.chunks_mut(chunk_size).collect();
++        chunks.into_par_iter()
+     }
+ 
+     #[cfg(feature = "parallel")]
+@@ -521,20 +473,16 @@ impl SecureColumnByCoords<SimdBackend> {
+         &self,
+         chunk_size: usize,
+     ) -> impl IndexedParallelIterator<Item = SecureColumnByCoordsSlice<'_>> {
+-        let [a, b, c, d] = &self.columns;
+-        a.data
+-            .par_chunks(chunk_size)
+-            .zip(b.data.par_chunks(chunk_size))
+-            .zip(c.data.par_chunks(chunk_size))
+-            .zip(d.data.par_chunks(chunk_size))
+-            .map(|(((a, b), c), d)| {
+-                SecureColumnByCoordsSlice([
+-                    BaseColumnSlice(a),
+-                    BaseColumnSlice(b),
+-                    BaseColumnSlice(c),
+-                    BaseColumnSlice(d),
+-                ])
++        let mut iters = self.columns.each_ref().map(|x| x.data.chunks(chunk_size));
++        let n = iters[0].len();
++        let chunks: Vec<SecureColumnByCoordsSlice<'_>> = (0..n)
++            .map(|_| {
++                SecureColumnByCoordsSlice(
++                    iters.each_mut().map(|it| BaseColumnSlice(it.next().unwrap())),
++                )
+             })
++            .collect();
++        chunks.into_par_iter()
+     }
+ 
+     pub fn from_cpu(cpu: SecureColumnByCoords<CpuBackend>) -> Self {
+@@ -673,16 +621,9 @@ impl VeryPackedSecureColumnByCoords {
+     /// `vec_index` must be a valid index.
+     pub unsafe fn packed_at(&self, vec_index: usize) -> VeryPackedSecureField {
+         VeryPackedSecureField::from_fn(|i| {
+-            PackedQM31([
+-                PackedCM31([
+-                    self.columns[0].data.get_unchecked(vec_index).0[i],
+-                    self.columns[1].data.get_unchecked(vec_index).0[i],
+-                ]),
+-                PackedCM31([
+-                    self.columns[2].data.get_unchecked(vec_index).0[i],
+-                    self.columns[3].data.get_unchecked(vec_index).0[i],
+-                ]),
+-            ])
++            PackedQM31::from_packed_m31s(std::array::from_fn(|k| {
++                self.columns[k].data.get_unchecked(vec_index).0[i]
++            }))
+         })
+     }
+ 
+@@ -691,23 +632,18 @@ impl VeryPackedSecureColumnByCoords {
+     /// `vec_index` must be a valid index.
+     pub unsafe fn set_packed(&mut self, vec_index: usize, value: VeryPackedSecureField) {
+         for i in 0..N_VERY_PACKED_ELEMS {
+-            let PackedQM31([PackedCM31([a, b]), PackedCM31([c, d])]) = value.0[i];
+-            self.columns[0].data.get_unchecked_mut(vec_index).0[i] = a;
+-            self.columns[1].data.get_unchecked_mut(vec_index).0[i] = b;
+-            self.columns[2].data.get_unchecked_mut(vec_index).0[i] = c;
+-            self.columns[3].data.get_unchecked_mut(vec_index).0[i] = d;
++            for (k, coord) in value.0[i].into_packed_m31s().into_iter().enumerate() {
++                self.columns[k].data.get_unchecked_mut(vec_index).0[i] = coord;
++            }
+         }
+     }
+ 
+     pub fn to_vec(&self) -> Vec<SecureField> {
+-        izip!(
+-            self.columns[0].to_cpu(),
+-            self.columns[1].to_cpu(),
+-            self.columns[2].to_cpu(),
+-            self.columns[3].to_cpu(),
+-        )
+-        .map(|(a, b, c, d)| SecureField::from_m31_array([a, b, c, d]))
+-        .collect()
++        let cols: [Vec<BaseField>; SECURE_EXTENSION_DEGREE] =
++            std::array::from_fn(|k| self.columns[k].to_cpu());
++        (0..cols[0].len())
++            .map(|i| SecureField::from_m31_array(std::array::from_fn(|k| cols[k][i])))
++            .collect()
+     }
+ 
+     /// Transforms a `&mut SecureColumnByCoords<SimdBackend>` to a
+@@ -724,9 +660,9 @@ impl VeryPackedSecureColumnByCoords {
+         &mut self,
+         chunk_size: usize,
+     ) -> impl ExactSizeIterator<Item = VeryPackedSecureColumnByCoordsMutSlice<'_>> {
+-        let [a, b, c, d] =
+-            self.columns.get_disjoint_mut([0, 1, 2, 3]).unwrap().map(|x| x.chunks_mut(chunk_size));
+-        izip!(a, b, c, d).map(|(a, b, c, d)| VeryPackedSecureColumnByCoordsMutSlice([a, b, c, d]))
++        let mut iters = self.columns.each_mut().map(|x| x.chunks_mut(chunk_size).into_iter());
++        let n = iters[0].len();
++        (0..n).map(move |_| VeryPackedSecureColumnByCoordsMutSlice(iters.each_mut().map(|it| it.next().unwrap())))
+     }
+ 
+     #[cfg(feature = "parallel")]
+@@ -734,24 +670,13 @@ impl VeryPackedSecureColumnByCoords {
+         &mut self,
+         chunk_size: usize,
+     ) -> impl IndexedParallelIterator<Item = VeryPackedSecureColumnByCoordsMutSlice<'_>> {
+-        let [a, b, c, d] = &mut self.columns;
+-        a.data
+-            .par_chunks_mut(chunk_size)
+-            .zip(b.data.par_chunks_mut(chunk_size))
+-            .zip(c.data.par_chunks_mut(chunk_size))
+-            .zip(d.data.par_chunks_mut(chunk_size))
+-            .map(|(((a, b), c), d)| {
+-                VeryPackedSecureColumnByCoordsMutSlice([
+-                    VeryPackedBaseColumnMutSlice(a),
+-                    VeryPackedBaseColumnMutSlice(b),
+-                    VeryPackedBaseColumnMutSlice(c),
+-                    VeryPackedBaseColumnMutSlice(d),
+-                ])
+-            })
++        let chunks: Vec<VeryPackedSecureColumnByCoordsMutSlice<'_>> = self.chunks_mut(chunk_size).collect();
++        chunks.into_par_iter()
+     }
+ }
+ 
+ #[cfg(test)]
++#[cfg_attr(feature = "m31_6", allow(unused_imports))]
+ mod tests {
+     use std::array;
+ 
+@@ -802,6 +727,7 @@ mod tests {
+         assert_eq!(col.at(3 * CHUNK_SIZE * N_LANES + 1), BaseField::from(5678));
+     }
+ 
++    #[cfg(not(feature = "m31_6"))]
+     #[test]
+     fn test_secure_column_by_coords_chunks_mut() {
+         const COL_PACKED_SIZE: usize = 16;
+diff --git a/crates/stwo/src/prover/backend/simd/fri.rs b/crates/stwo/src/prover/backend/simd/fri.rs
+index 4ac6b7f..6e720f6 100644
+--- a/crates/stwo/src/prover/backend/simd/fri.rs
++++ b/crates/stwo/src/prover/backend/simd/fri.rs
+@@ -9,7 +9,7 @@ use super::SimdBackend;
+ use super::m31::{LOG_N_LANES, N_LANES, PackedBaseField};
+ use crate::core::circle::Coset;
+ use crate::core::fields::m31::BaseField;
+-use crate::core::fields::qm31::SecureField;
++use crate::core::fields::qm31::{SECURE_EXTENSION_DEGREE, SecureField};
+ use crate::core::poly::line::LineDomain;
+ use crate::core::poly::utils::domain_line_twiddles_from_tree;
+ use crate::core::utils::uninit_vec;
+@@ -59,7 +59,7 @@ impl FriOps for SimdBackend {
+ 
+         folded_values_iter.enumerate().for_each(|(chunk_idx, mut dst_chunk)| {
+             let chunk_start = chunk_idx * FOLD_CHUNK_SIZE;
+-            let mut layer_values: Vec<[PackedBaseField; 4]> = unsafe { uninit_vec(1 << fold_step) };
++            let mut layer_values: Vec<[PackedBaseField; SECURE_EXTENSION_DEGREE]> = unsafe { uninit_vec(1 << fold_step) };
+             let packed_chunk_len = dst_chunk.0[0].0.len();
+ 
+             for local_i in 0..packed_chunk_len {
+@@ -82,7 +82,7 @@ impl FriOps for SimdBackend {
+                             }));
+                             let val0 = layer_values[2 * j];
+                             let val1 = layer_values[2 * j + 1];
+-                            let pairs: [_; 4] = array::from_fn(|c| {
++                            let pairs: [_; SECURE_EXTENSION_DEGREE] = array::from_fn(|c| {
+                                 let (a, b) = val0[c].deinterleave(val1[c]);
+                                 simd_ibutterfly(a, b, packed_itwiddles)
+                             });
+@@ -150,7 +150,7 @@ impl FriOps for SimdBackend {
+                     let (t0, _) = compute_first_twiddles(twiddle_dbl);
+                     let val0 = src.values.packed_at(vec_index * 2).into_packed_m31s();
+                     let val1 = src.values.packed_at(vec_index * 2 + 1).into_packed_m31s();
+-                    let pairs: [_; 4] = array::from_fn(|i| {
++                    let pairs: [_; SECURE_EXTENSION_DEGREE] = array::from_fn(|i| {
+                         let (a, b) = val0[i].deinterleave(val1[i]);
+                         simd_ibutterfly(a, b, t0)
+                     });
+@@ -216,11 +216,7 @@ pub fn fold_circle_evaluation_into_line(
+ 
+     // Decompose alpha into M31 components. Since the input is BaseField (only coordinate 0 is
+     // nonzero), we avoid a full QM31*QM31 multiply and use 4 independent BaseField multiplies.
+-    let [a0, a1, a2, a3] = alpha.to_m31_array();
+-    let a0 = PackedBaseField::broadcast(a0);
+-    let a1 = PackedBaseField::broadcast(a1);
+-    let a2 = PackedBaseField::broadcast(a2);
+-    let a3 = PackedBaseField::broadcast(a3);
++    let alpha_coords = alpha.to_m31_array().map(PackedBaseField::broadcast);
+ 
+     #[cfg(not(feature = "parallel"))]
+     let dst_iter = folded_values.chunks_mut(FOLD_CHUNK_SIZE);
+@@ -248,7 +244,9 @@ pub fn fold_circle_evaluation_into_line(
+                 };
+                 // f + alpha * g, where f and g are BaseField (packed in coordinate 0).
+                 // alpha * g = (a0*g, a1*g, a2*g, a3*g) in M31 coordinates.
+-                PackedSecureField::from_packed_m31s([f + a0 * g, a1 * g, a2 * g, a3 * g])
++                let mut coords = alpha_coords.map(|a| a * g);
++                coords[0] += f;
++                PackedSecureField::from_packed_m31s(coords)
+             };
+             unsafe { dst_chunk.set_packed(index, value) };
+         }
+@@ -265,30 +263,24 @@ fn decomposition_coefficient(
+     eval: &SecureEvaluation<SimdBackend, BitReversedOrder>,
+ ) -> SecureField {
+     let cols = &eval.values.columns;
+-    let [mut x_sum, mut y_sum, mut z_sum, mut w_sum] = [PackedBaseField::zero(); 4];
++    let mut sums = [PackedBaseField::zero(); SECURE_EXTENSION_DEGREE];
+ 
+     let range = cols[0].len() / N_LANES;
+     let (half_a, half_b) = (range / 2, range);
+ 
+     for i in 0..half_a {
+-        x_sum += cols[0].data[i];
+-        y_sum += cols[1].data[i];
+-        z_sum += cols[2].data[i];
+-        w_sum += cols[3].data[i];
++        for (k, sum) in sums.iter_mut().enumerate() {
++            *sum += cols[k].data[i];
++        }
+     }
+     for i in half_a..half_b {
+-        x_sum -= cols[0].data[i];
+-        y_sum -= cols[1].data[i];
+-        z_sum -= cols[2].data[i];
+-        w_sum -= cols[3].data[i];
++        for (k, sum) in sums.iter_mut().enumerate() {
++            *sum -= cols[k].data[i];
++        }
+     }
+ 
+-    let x = x_sum.pointwise_sum();
+-    let y = y_sum.pointwise_sum();
+-    let z = z_sum.pointwise_sum();
+-    let w = w_sum.pointwise_sum();
+-
+-    SecureField::from_m31(x, y, z, w) / BaseField::from_u32_unchecked(1 << eval.domain.log_size())
++    SecureField::from_m31_array(sums.map(|x| x.pointwise_sum()))
++        / BaseField::from_u32_unchecked(1 << eval.domain.log_size())
+ }
+ 
+ #[cfg(test)]
+@@ -369,12 +361,7 @@ mod tests {
+         let poly = CircleCoefficients::<SimdBackend>::new(coeffs);
+         let values = poly.evaluate(domain);
+         let avx_column = SecureColumnByCoords::<SimdBackend> {
+-            columns: [
+-                values.values.clone(),
+-                values.values.clone(),
+-                values.values.clone(),
+-                values.values.clone(),
+-            ],
++            columns: std::array::from_fn(|_| values.values.clone()),
+         };
+         let avx_eval = SecureEvaluation::new(domain, avx_column.clone());
+         let cpu_eval =
+diff --git a/crates/stwo/src/prover/backend/simd/grind.rs b/crates/stwo/src/prover/backend/simd/grind.rs
+index cef08af..8e1ff0a 100644
+--- a/crates/stwo/src/prover/backend/simd/grind.rs
++++ b/crates/stwo/src/prover/backend/simd/grind.rs
+@@ -1,4 +1,4 @@
+-use std::simd::cmp::SimdPartialOrd;
++use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
+ use std::simd::num::SimdUint;
+ use std::simd::u32x16;
+ 
+@@ -25,9 +25,18 @@ impl<const IS_M31_OUTPUT: bool> GrindOps<Blake2sChannelGeneric<IS_M31_OUTPUT>> f
+     fn grind(channel: &Blake2sChannelGeneric<IS_M31_OUTPUT>, pow_bits: u32) -> u64 {
+         let _span = span!(Level::TRACE, "Simd Blake2s Grind", class = "Blake2s Grind");
+ 
+-        // TODO(first): support more than 32 bits.
+-        assert!(pow_bits <= 32, "pow_bits > 32 is not supported");
++        // Up to 64 bits: words 0 and 1 of the hash (see `grind_blake`), matching
++        // `Channel::verify_pow_nonce`, which counts trailing zeros of the first 16 bytes.
++        assert!(pow_bits <= 64, "pow_bits > 64 is not supported");
+         let digest = channel.digest();
++        if IS_M31_OUTPUT {
++            if let Some(nonce) = external_grind(&digest.0, pow_bits) {
++                if channel.verify_pow_nonce(pow_bits, nonce) {
++                    return nonce;
++                }
++                eprintln!("STWO_GRIND_CMD returned an invalid nonce {nonce}; grinding on the CPU");
++            }
++        }
+ 
+         // Compute the prefix digest H(POW_PREFIX, [0_u8; 12], digest, n_bits).
+         let mut hasher = Blake2sHasherGeneric::<IS_M31_OUTPUT>::default();
+@@ -63,6 +72,7 @@ fn grind_blake<const IS_M31_OUTPUT: bool>(digest: &[u32], hi: u32, pow_bits: u32
+     const NONCE_SIZE: usize = std::mem::size_of::<u64>();
+     let zero: u32x16 = u32x16::splat(0);
+     let offsets_vec = u32x16::from(std::array::from_fn(|i| i as u32));
++    let pow_bits_scalar = pow_bits;
+     let pow_bits = u32x16::splat(pow_bits);
+ 
+     let state: [_; 8] = std::array::from_fn(|i| u32x16::splat(digest[i]));
+@@ -78,7 +88,16 @@ fn grind_blake<const IS_M31_OUTPUT: bool>(digest: &[u32], hi: u32, pow_bits: u32
+         });
+         let res = hash_16(msgs, (DIGEST_SIZE + NONCE_SIZE) as u64);
+         let res0 = if IS_M31_OUTPUT { PackedM31::reduce_simd(res[0]).into_simd() } else { res[0] };
+-        let success_mask = res0.trailing_zeros().simd_ge(pow_bits);
++        let tz0 = res0.trailing_zeros();
++        // Trailing zeros of (word1 << 32 | word0): continue into word 1 when word 0 is zero.
++        let tz = if pow_bits_scalar > 32 {
++            let res1 =
++                if IS_M31_OUTPUT { PackedM31::reduce_simd(res[1]).into_simd() } else { res[1] };
++            tz0 + res0.simd_eq(zero).select(res1.trailing_zeros(), zero)
++        } else {
++            tz0
++        };
++        let success_mask = tz.simd_ge(pow_bits);
+         if success_mask.any() {
+             let i = success_mask.to_array().iter().position(|&x| x).unwrap();
+             return Some(((hi as u64) << 32) + low as u64 + i as u64);
+@@ -257,3 +276,23 @@ mod tests {
+         test_grind_is_deterministic::<crate::core::channel::Poseidon252Channel>();
+     }
+ }
++
++/// Optional external grinder (for example a GPU): if `STWO_GRIND_CMD` is set and
++/// `pow_bits >= STWO_GRIND_MIN_BITS` (default 24), runs `sh -c "$STWO_GRIND_CMD <digest hex> <bits>"`
++/// and parses `nonce=<u64>` from its stdout. The caller verifies the nonce.
++fn external_grind(digest: &[u8; 32], pow_bits: u32) -> Option<u64> {
++    let cmd = std::env::var("STWO_GRIND_CMD").ok()?;
++    let min_bits: u32 =
++        std::env::var("STWO_GRIND_MIN_BITS").ok().and_then(|v| v.parse().ok()).unwrap_or(24);
++    if pow_bits < min_bits {
++        return None;
++    }
++    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
++    let out = std::process::Command::new("sh")
++        .arg("-c")
++        .arg(format!("{cmd} {hex} {pow_bits}"))
++        .output()
++        .ok()?;
++    let stdout = String::from_utf8_lossy(&out.stdout);
++    stdout.lines().find_map(|l| l.trim().strip_prefix("nonce=").and_then(|n| n.parse().ok()))
++}
+diff --git a/crates/stwo/src/prover/backend/simd/km31.rs b/crates/stwo/src/prover/backend/simd/km31.rs
+new file mode 100644
+index 0000000..02e927e
+--- /dev/null
++++ b/crates/stwo/src/prover/backend/simd/km31.rs
+@@ -0,0 +1,206 @@
++//! SIMD implementation of [`KM31`] (the cubic subfield of the M31^6 secure field).
++use std::array;
++use std::ops::{Add, Mul, MulAssign, Neg, Sub};
++
++use bytemuck::{Pod, Zeroable};
++use num_traits::{One, Zero};
++
++use super::PACKED_CM31_BATCH_INVERSE_CHUNK_SIZE;
++use super::m31::{N_LANES, PackedM31};
++use crate::core::fields::km31::KM31;
++use crate::core::fields::{FieldExpOps, batch_inverse_chunked};
++use crate::core::utils;
++
++/// SIMD implementation of [`KM31`]: three [`PackedM31`] coordinates.
++#[derive(Copy, Clone, Debug)]
++pub struct PackedKM31(pub [PackedM31; 3]);
++
++unsafe impl Send for PackedKM31 {}
++unsafe impl Sync for PackedKM31 {}
++
++impl PackedKM31 {
++    pub const fn broadcast(value: KM31) -> Self {
++        Self([
++            PackedM31::broadcast(value.0),
++            PackedM31::broadcast(value.1),
++            PackedM31::broadcast(value.2),
++        ])
++    }
++
++    pub const fn a(&self) -> PackedM31 {
++        self.0[0]
++    }
++
++    pub fn to_array(&self) -> [KM31; N_LANES] {
++        let a = self.0[0].to_array();
++        let b = self.0[1].to_array();
++        let c = self.0[2].to_array();
++        array::from_fn(|i| KM31(a[i], b[i], c[i]))
++    }
++
++    pub fn from_array(values: [KM31; N_LANES]) -> Self {
++        Self([
++            PackedM31::from_array(values.map(|v| v.0)),
++            PackedM31::from_array(values.map(|v| v.1)),
++            PackedM31::from_array(values.map(|v| v.2)),
++        ])
++    }
++
++    pub fn interleave(self, other: Self) -> (Self, Self) {
++        let mut l = [PackedM31::zero(); 3];
++        let mut r = [PackedM31::zero(); 3];
++        for k in 0..3 {
++            (l[k], r[k]) = self.0[k].interleave(other.0[k]);
++        }
++        (Self(l), Self(r))
++    }
++
++    pub fn deinterleave(self, other: Self) -> (Self, Self) {
++        let mut e = [PackedM31::zero(); 3];
++        let mut o = [PackedM31::zero(); 3];
++        for k in 0..3 {
++            (e[k], o[k]) = self.0[k].deinterleave(other.0[k]);
++        }
++        (Self(e), Self(o))
++    }
++
++    pub fn double(self) -> Self {
++        Self(self.0.map(|x| x.double()))
++    }
++
++    #[inline(always)]
++    fn mul_w(x: PackedM31) -> PackedM31 {
++        let x2 = x + x;
++        x2 + x2 + x
++    }
++}
++
++impl Add for PackedKM31 {
++    type Output = Self;
++    fn add(self, rhs: Self) -> Self {
++        Self([self.0[0] + rhs.0[0], self.0[1] + rhs.0[1], self.0[2] + rhs.0[2]])
++    }
++}
++
++impl Sub for PackedKM31 {
++    type Output = Self;
++    fn sub(self, rhs: Self) -> Self {
++        Self([self.0[0] - rhs.0[0], self.0[1] - rhs.0[1], self.0[2] - rhs.0[2]])
++    }
++}
++
++impl Mul for PackedKM31 {
++    type Output = Self;
++    fn mul(self, rhs: Self) -> Self {
++        let [a0, a1, a2] = self.0;
++        let [b0, b1, b2] = rhs.0;
++        let v0 = a0 * b0;
++        let v1 = a1 * b1;
++        let v2 = a2 * b2;
++        let m01 = (a0 + a1) * (b0 + b1) - v0 - v1;
++        let m12 = (a1 + a2) * (b1 + b2) - v1 - v2;
++        let m02 = (a0 + a2) * (b0 + b2) - v0 - v2;
++        Self([v0 + Self::mul_w(m12), m01 + Self::mul_w(v2), m02 + v1])
++    }
++}
++
++impl Zero for PackedKM31 {
++    fn zero() -> Self {
++        Self([PackedM31::zero(); 3])
++    }
++    fn is_zero(&self) -> bool {
++        self.0.iter().all(|x| x.is_zero())
++    }
++}
++
++unsafe impl Pod for PackedKM31 {}
++
++unsafe impl Zeroable for PackedKM31 {
++    fn zeroed() -> Self {
++        unsafe { core::mem::zeroed() }
++    }
++}
++
++impl One for PackedKM31 {
++    fn one() -> Self {
++        Self([PackedM31::one(), PackedM31::zero(), PackedM31::zero()])
++    }
++}
++
++impl MulAssign for PackedKM31 {
++    fn mul_assign(&mut self, rhs: Self) {
++        *self = *self * rhs;
++    }
++}
++
++impl FieldExpOps for PackedKM31 {
++    fn inverse(&self) -> Self {
++        assert!(!self.is_zero(), "0 has no inverse");
++        let [a0, a1, a2] = self.0;
++        let t0 = a0 * a0 - Self::mul_w(a1 * a2);
++        let t1 = Self::mul_w(a2 * a2) - a0 * a1;
++        let t2 = a1 * a1 - a0 * a2;
++        let norm = a0 * t0 + Self::mul_w(a2 * t1 + a1 * t2);
++        let ni = norm.inverse();
++        Self([t0 * ni, t1 * ni, t2 * ni])
++    }
++
++    fn batch_inverse(column: &[Self]) -> Vec<Self> {
++        let mut result = unsafe { utils::uninit_vec(column.len()) };
++        batch_inverse_chunked(column, &mut result, PACKED_CM31_BATCH_INVERSE_CHUNK_SIZE);
++        result
++    }
++}
++
++impl Add<PackedM31> for PackedKM31 {
++    type Output = Self;
++    fn add(self, rhs: PackedM31) -> Self {
++        Self([self.0[0] + rhs, self.0[1], self.0[2]])
++    }
++}
++
++impl Sub<PackedM31> for PackedKM31 {
++    type Output = Self;
++    fn sub(self, rhs: PackedM31) -> Self {
++        Self([self.0[0] - rhs, self.0[1], self.0[2]])
++    }
++}
++
++impl Mul<PackedM31> for PackedKM31 {
++    type Output = Self;
++    fn mul(self, rhs: PackedM31) -> Self {
++        Self(self.0.map(|x| x * rhs))
++    }
++}
++
++impl Neg for PackedKM31 {
++    type Output = Self;
++    fn neg(self) -> Self {
++        Self(self.0.map(|x| -x))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::array;
++
++    use rand::rngs::SmallRng;
++    use rand::{Rng, SeedableRng};
++
++    use super::PackedKM31;
++    use crate::core::fields::FieldExpOps;
++    use crate::core::fields::km31::KM31;
++
++    #[test]
++    fn packed_km31_matches_scalar() {
++        let mut rng = SmallRng::seed_from_u64(0);
++        let lhs: [KM31; 16] = rng.random();
++        let rhs: [KM31; 16] = rng.random();
++        let pl = PackedKM31::from_array(lhs);
++        let pr = PackedKM31::from_array(rhs);
++        assert_eq!((pl * pr).to_array(), array::from_fn(|i| lhs[i] * rhs[i]));
++        assert_eq!((pl + pr).to_array(), array::from_fn(|i| lhs[i] + rhs[i]));
++        assert_eq!((pl - pr).to_array(), array::from_fn(|i| lhs[i] - rhs[i]));
++        assert_eq!(pl.inverse().to_array(), lhs.map(|x| x.inverse()));
++    }
++}
+diff --git a/crates/stwo/src/prover/backend/simd/lookups/mle.rs b/crates/stwo/src/prover/backend/simd/lookups/mle.rs
+index 9211e62..08b1940 100644
+--- a/crates/stwo/src/prover/backend/simd/lookups/mle.rs
++++ b/crates/stwo/src/prover/backend/simd/lookups/mle.rs
+@@ -107,7 +107,7 @@ mod tests {
+         let values = test_channel().draw_secure_felts(1 << N_VARIABLES);
+         let mle_simd = Mle::<SimdBackend, SecureField>::new(values.iter().copied().collect());
+         let mle_cpu = Mle::<CpuBackend, SecureField>::new(values);
+-        let random_assignment = SecureField::from_u32_unchecked(7, 12, 3, 2);
++        let random_assignment = SecureField::from_m31_array(std::array::from_fn(|k| [7, 12, 3, 2, 5, 9][k].into()));
+         let mle_fixed_cpu = mle_cpu.fix_first_variable(random_assignment);
+ 
+         let mle_fixed_simd = mle_simd.fix_first_variable(random_assignment);
+@@ -121,7 +121,7 @@ mod tests {
+         let values = (0..1 << N_VARIABLES).map(BaseField::from).collect_vec();
+         let mle_simd = Mle::<SimdBackend, BaseField>::new(values.iter().copied().collect());
+         let mle_cpu = Mle::<CpuBackend, BaseField>::new(values);
+-        let random_assignment = SecureField::from_u32_unchecked(7, 12, 3, 2);
++        let random_assignment = SecureField::from_m31_array(std::array::from_fn(|k| [7, 12, 3, 2, 5, 9][k].into()));
+         let mle_fixed_cpu = mle_cpu.fix_first_variable(random_assignment);
+ 
+         let mle_fixed_simd = mle_simd.fix_first_variable(random_assignment);
+diff --git a/crates/stwo/src/prover/backend/simd/mod.rs b/crates/stwo/src/prover/backend/simd/mod.rs
+index 19052f3..8b145e0 100644
+--- a/crates/stwo/src/prover/backend/simd/mod.rs
++++ b/crates/stwo/src/prover/backend/simd/mod.rs
+@@ -14,6 +14,7 @@ pub mod blake2s_lifted;
+ pub mod blake2s_ref;
+ pub mod circle;
+ pub mod cm31;
++pub mod km31;
+ pub mod column;
+ pub mod conversion;
+ pub mod domain;
+diff --git a/crates/stwo/src/prover/backend/simd/qm31.rs b/crates/stwo/src/prover/backend/simd/qm31.rs
+index 15a3bc6..40fffed 100644
+--- a/crates/stwo/src/prover/backend/simd/qm31.rs
++++ b/crates/stwo/src/prover/backend/simd/qm31.rs
+@@ -7,18 +7,27 @@ use num_traits::{One, Zero};
+ use rand::distr::{Distribution, StandardUniform};
+ 
+ use super::PACKED_QM31_BATCH_INVERSE_CHUNK_SIZE;
++#[cfg(not(feature = "m31_6"))]
+ use super::cm31::PackedCM31;
++#[cfg(feature = "m31_6")]
++use super::km31::PackedKM31;
+ use super::m31::{N_LANES, PackedM31};
+ use crate::core::fields::m31::M31;
+-use crate::core::fields::qm31::QM31;
++use crate::core::fields::qm31::{QM31, SECURE_EXTENSION_DEGREE};
+ use crate::core::fields::{FieldExpOps, batch_inverse_chunked};
+ use crate::core::utils;
+ 
+ pub type PackedSecureField = PackedQM31;
++/// Packed form of [`crate::core::fields::qm31::SecureSubField`].
++#[cfg(not(feature = "m31_6"))]
++pub type PackedSecureSubField = PackedCM31;
++/// Packed form of [`crate::core::fields::qm31::SecureSubField`].
++#[cfg(feature = "m31_6")]
++pub type PackedSecureSubField = PackedKM31;
+ 
+ /// SIMD implementation of [`QM31`].
+ #[derive(Copy, Clone, Debug)]
+-pub struct PackedQM31(pub [PackedCM31; 2]);
++pub struct PackedQM31(pub [PackedSecureSubField; 2]);
+ 
+ unsafe impl Send for PackedQM31 {}
+ unsafe impl Sync for PackedQM31 {}
+@@ -26,16 +35,16 @@ unsafe impl Sync for PackedQM31 {}
+ impl PackedQM31 {
+     /// Constructs a new instance with all vector elements set to `value`.
+     pub const fn broadcast(value: QM31) -> Self {
+-        Self([PackedCM31::broadcast(value.0), PackedCM31::broadcast(value.1)])
++        Self([PackedSecureSubField::broadcast(value.0), PackedSecureSubField::broadcast(value.1)])
+     }
+ 
+     /// Returns all `a` values such that each vector element is represented as `a + bu`.
+-    pub const fn a(&self) -> PackedCM31 {
++    pub const fn a(&self) -> PackedSecureSubField {
+         self.0[0]
+     }
+ 
+     /// Returns all `b` values such that each vector element is represented as `a + bu`.
+-    pub const fn b(&self) -> PackedCM31 {
++    pub const fn b(&self) -> PackedSecureSubField {
+         self.0[1]
+     }
+ 
+@@ -48,7 +57,7 @@ impl PackedQM31 {
+     pub fn from_array(values: [QM31; N_LANES]) -> Self {
+         let a = values.map(|v| v.0);
+         let b = values.map(|v| v.1);
+-        Self([PackedCM31::from_array(a), PackedCM31::from_array(b)])
++        Self([PackedSecureSubField::from_array(a), PackedSecureSubField::from_array(b)])
+     }
+ 
+     /// Interleaves two vectors.
+@@ -82,16 +91,33 @@ impl PackedQM31 {
+ 
+     /// Returns vectors `a, b, c, d` such that element `i` is represented as
+     /// `QM31(a_i, b_i, c_i, d_i)`.
+-    pub const fn into_packed_m31s(self) -> [PackedM31; 4] {
++    #[cfg(not(feature = "m31_6"))]
++    pub const fn into_packed_m31s(self) -> [PackedM31; SECURE_EXTENSION_DEGREE] {
+         let Self([PackedCM31([a, b]), PackedCM31([c, d])]) = self;
+         [a, b, c, d]
+     }
+ 
++    /// Returns the six coordinate vectors (see [`QM31::to_m31_array`]).
++    #[cfg(feature = "m31_6")]
++    pub const fn into_packed_m31s(self) -> [PackedM31; SECURE_EXTENSION_DEGREE] {
++        let Self([PackedKM31([a, b, c]), PackedKM31([d, e, f])]) = self;
++        [a, b, c, d, e, f]
++    }
++
+     /// Creates an instance from vectors `a, b, c, d` such that element `i`
+     /// is represented as `QM31(a_i, b_i, c_i, d_i)`.
+-    pub const fn from_packed_m31s([a, b, c, d]: [PackedM31; 4]) -> Self {
++    #[cfg(not(feature = "m31_6"))]
++    pub const fn from_packed_m31s([a, b, c, d]: [PackedM31; SECURE_EXTENSION_DEGREE]) -> Self {
+         Self([PackedCM31([a, b]), PackedCM31([c, d])])
+     }
++
++    /// Inverse of [`Self::into_packed_m31s`].
++    #[cfg(feature = "m31_6")]
++    pub const fn from_packed_m31s(
++        [a, b, c, d, e, f]: [PackedM31; SECURE_EXTENSION_DEGREE],
++    ) -> Self {
++        Self([PackedKM31([a, b, c]), PackedKM31([d, e, f])])
++    }
+ }
+ 
+ impl Add for PackedQM31 {
+@@ -110,6 +136,7 @@ impl Sub for PackedQM31 {
+     }
+ }
+ 
++#[cfg(not(feature = "m31_6"))]
+ impl Mul for PackedQM31 {
+     type Output = Self;
+ 
+@@ -133,9 +160,22 @@ impl Mul for PackedQM31 {
+     }
+ }
+ 
++#[cfg(feature = "m31_6")]
++impl Mul for PackedQM31 {
++    type Output = Self;
++
++    fn mul(self, rhs: Self) -> Self::Output {
++        // (a + bi) * (c + di) = (ac - bd) + ((a + b)(c + d) - ac - bd)i.
++        let ac = self.a() * rhs.a();
++        let bd = self.b() * rhs.b();
++        let s = (self.a() + self.b()) * (rhs.a() + rhs.b());
++        Self([ac - bd, s - ac - bd])
++    }
++}
++
+ impl Zero for PackedQM31 {
+     fn zero() -> Self {
+-        Self([PackedCM31::zero(), PackedCM31::zero()])
++        Self([PackedSecureSubField::zero(), PackedSecureSubField::zero()])
+     }
+ 
+     fn is_zero(&self) -> bool {
+@@ -145,7 +185,7 @@ impl Zero for PackedQM31 {
+ 
+ impl One for PackedQM31 {
+     fn one() -> Self {
+-        Self([PackedCM31::one(), PackedCM31::zero()])
++        Self([PackedSecureSubField::one(), PackedSecureSubField::zero()])
+     }
+ }
+ 
+@@ -162,6 +202,7 @@ impl MulAssign for PackedQM31 {
+ }
+ 
+ impl FieldExpOps for PackedQM31 {
++    #[cfg(not(feature = "m31_6"))]
+     fn inverse(&self) -> Self {
+         assert!(!self.is_zero(), "0 has no inverse");
+         // (a + bu)^-1 = (a - bu) / (a^2 - (2+i)b^2).
+@@ -172,6 +213,14 @@ impl FieldExpOps for PackedQM31 {
+         Self([self.a() * denom_inverse, -self.b() * denom_inverse])
+     }
+ 
++    #[cfg(feature = "m31_6")]
++    fn inverse(&self) -> Self {
++        assert!(!self.is_zero(), "0 has no inverse");
++        // (a + bi)^-1 = (a - bi) / (a^2 + b^2).
++        let denom_inverse = (self.a().square() + self.b().square()).inverse();
++        Self([self.a() * denom_inverse, -self.b() * denom_inverse])
++    }
++
+     fn batch_inverse(column: &[Self]) -> Vec<Self> {
+         let mut result = unsafe { utils::uninit_vec(column.len()) };
+         batch_inverse_chunked(column, &mut result, PACKED_QM31_BATCH_INVERSE_CHUNK_SIZE);
+@@ -201,10 +250,10 @@ impl Mul<PackedM31> for PackedQM31 {
+     }
+ }
+ 
+-impl Mul<PackedCM31> for PackedQM31 {
++impl Mul<PackedSecureSubField> for PackedQM31 {
+     type Output = Self;
+ 
+-    fn mul(self, rhs: PackedCM31) -> Self::Output {
++    fn mul(self, rhs: PackedSecureSubField) -> Self::Output {
+         let Self([a, b]) = self;
+         Self([a * rhs, b * rhs])
+     }
+@@ -311,12 +360,9 @@ impl Distribution<PackedQM31> for StandardUniform {
+ 
+ impl From<PackedM31> for PackedQM31 {
+     fn from(value: PackedM31) -> Self {
+-        PackedQM31::from_packed_m31s([
+-            value,
+-            PackedM31::zero(),
+-            PackedM31::zero(),
+-            PackedM31::zero(),
+-        ])
++        let mut coords = [PackedM31::zero(); SECURE_EXTENSION_DEGREE];
++        coords[0] = value;
++        PackedQM31::from_packed_m31s(coords)
+     }
+ }
+ 
+diff --git a/crates/stwo/src/prover/backend/simd/quotients.rs b/crates/stwo/src/prover/backend/simd/quotients.rs
+index 709e1b7..e1a7e97 100644
+--- a/crates/stwo/src/prover/backend/simd/quotients.rs
++++ b/crates/stwo/src/prover/backend/simd/quotients.rs
+@@ -18,7 +18,7 @@ use crate::core::pcs::quotients::{ColumnSampleBatch, quotient_constants};
+ use crate::core::poly::circle::{CanonicCoset, CircleDomain};
+ use crate::prover::QuotientOps;
+ use crate::prover::backend::CpuBackend;
+-use crate::prover::backend::simd::cm31::PackedCM31;
++use crate::prover::backend::simd::qm31::PackedSecureSubField;
+ use crate::prover::backend::simd::utils::to_lifted_simd;
+ use crate::prover::pcs::quotient_ops::AccumulatedNumerators;
+ use crate::prover::poly::BitReversedOrder;
+@@ -255,7 +255,7 @@ fn accumulate_numerators_on_subdomain(
+ fn denominator_inverses(
+     sample_points: &[CirclePoint<SecureField>],
+     domain: CircleDomain,
+-) -> Vec<Vec<PackedCM31>> {
++) -> Vec<Vec<PackedSecureSubField>> {
+     let domain_points = CircleDomainBitRevIterator::new(domain);
+ 
+     #[cfg(not(feature = "parallel"))]
+@@ -267,17 +267,17 @@ fn denominator_inverses(
+     sample_points_iter
+         .map(|sample_point| {
+             // Extract Pr, Pi.
+-            let prx = PackedCM31::broadcast(sample_point.x.0);
+-            let pry = PackedCM31::broadcast(sample_point.y.0);
+-            let pix = PackedCM31::broadcast(sample_point.x.1);
+-            let piy = PackedCM31::broadcast(sample_point.y.1);
++            let prx = PackedSecureSubField::broadcast(sample_point.x.0);
++            let pry = PackedSecureSubField::broadcast(sample_point.y.0);
++            let pix = PackedSecureSubField::broadcast(sample_point.x.1);
++            let piy = PackedSecureSubField::broadcast(sample_point.y.1);
+ 
+             // The iter itself is cloned for each sample batch.
+             let denominators = domain_points_iter
+                 .clone()
+                 .map(|points| (prx - points.x) * piy - (pry - points.y) * pix)
+                 .collect::<Vec<_>>();
+-            PackedCM31::batch_inverse(&denominators)
++            PackedSecureSubField::batch_inverse(&denominators)
+         })
+         .collect()
+ }
+@@ -288,7 +288,6 @@ mod tests {
+     use rand::rngs::SmallRng;
+     use rand::{Rng, SeedableRng};
+ 
+-    use crate::core::circle::SECURE_FIELD_CIRCLE_GEN;
+     use crate::core::fields::m31::BaseField;
+     use crate::core::fields::qm31::SecureField;
+     use crate::core::pcs::TreeVec;
+@@ -318,8 +317,8 @@ mod tests {
+ 
+         let mask_structure = (0..N_COLS).map(|_| rng.random_range(1..=2)).collect_vec();
+         let points = [
+-            SECURE_FIELD_CIRCLE_GEN.mul(rng.random::<u128>()),
+-            SECURE_FIELD_CIRCLE_GEN.mul(rng.random::<u128>()),
++            crate::core::circle::CirclePoint::<crate::core::fields::qm31::SecureField>::get_point(rng.random::<u64>() as u128),
++            crate::core::circle::CirclePoint::<crate::core::fields::qm31::SecureField>::get_point(rng.random::<u64>() as u128),
+         ];
+         let samples = (0..N_COLS)
+             .zip(mask_structure.iter())
+diff --git a/crates/stwo/src/prover/backend/simd/utils.rs b/crates/stwo/src/prover/backend/simd/utils.rs
+index dac1614..f2ce2bd 100644
+--- a/crates/stwo/src/prover/backend/simd/utils.rs
++++ b/crates/stwo/src/prover/backend/simd/utils.rs
+@@ -185,6 +185,7 @@ pub mod swizzle {
+ }
+ 
+ #[cfg(test)]
++#[cfg_attr(feature = "m31_6", allow(unused_imports))]
+ mod tests {
+     use itertools::Itertools;
+ 
+@@ -195,6 +196,7 @@ mod tests {
+     use crate::prover::backend::simd::m31::PackedBaseField;
+     use crate::qm31;
+ 
++    #[cfg(not(feature = "m31_6"))]
+     #[test]
+     fn test_transpose_leaf() {
+         // Create input and expected output (before packing them into SIMD). The input is a column
+diff --git a/crates/stwo/src/prover/backend/simd/very_packed_m31.rs b/crates/stwo/src/prover/backend/simd/very_packed_m31.rs
+index 9ae97d1..8d5462b 100644
+--- a/crates/stwo/src/prover/backend/simd/very_packed_m31.rs
++++ b/crates/stwo/src/prover/backend/simd/very_packed_m31.rs
+@@ -83,11 +83,11 @@ impl VeryPackedQM31 {
+         Self::from_fn(|_| PackedQM31::broadcast(value))
+     }
+ 
+-    pub fn from_very_packed_m31s([a, b, c, d]: [VeryPackedM31; 4]) -> Self {
+-        Self::from_fn(|i| PackedQM31::from_packed_m31s([a.0[i], b.0[i], c.0[i], d.0[i]]))
++    pub fn from_very_packed_m31s(coords: [VeryPackedM31; crate::core::fields::qm31::SECURE_EXTENSION_DEGREE]) -> Self {
++        Self::from_fn(|i| PackedQM31::from_packed_m31s(std::array::from_fn(|k| coords[k].0[i])))
+     }
+ 
+-    pub fn into_very_packed_m31s(self) -> [VeryPackedM31; 4] {
++    pub fn into_very_packed_m31s(self) -> [VeryPackedM31; crate::core::fields::qm31::SECURE_EXTENSION_DEGREE] {
+         std::array::from_fn(|i| VeryPackedM31::from(self.0.map(|v| v.into_packed_m31s()[i])))
+     }
+ }
+@@ -99,12 +99,9 @@ impl From<M31> for VeryPackedM31 {
+ 
+ impl From<VeryPackedM31> for VeryPackedQM31 {
+     fn from(value: VeryPackedM31) -> Self {
+-        VeryPackedQM31::from_very_packed_m31s([
+-            value,
+-            VeryPackedM31::zero(),
+-            VeryPackedM31::zero(),
+-            VeryPackedM31::zero(),
+-        ])
++        let mut coords = [VeryPackedM31::zero(); crate::core::fields::qm31::SECURE_EXTENSION_DEGREE];
++        coords[0] = value;
++        VeryPackedQM31::from_very_packed_m31s(coords)
+     }
+ }
+ 
+diff --git a/crates/stwo/src/prover/fri.rs b/crates/stwo/src/prover/fri.rs
+index 9d12ab1..39b39c2 100644
+--- a/crates/stwo/src/prover/fri.rs
++++ b/crates/stwo/src/prover/fri.rs
+@@ -98,7 +98,9 @@ pub struct FriProver<'a, B: FriOps + MerkleOpsLifted<MC::H>, MC: MerkleChannel>
+     inner_layers: Vec<FriInnerLayerProver<B, MC::H>>,
+     last_layer_poly: LinePoly,
+ }
+-impl<'a, B: FriOps + MerkleOpsLifted<MC::H>, MC: MerkleChannel> FriProver<'a, B, MC> {
++impl<'a, B: FriOps + MerkleOpsLifted<MC::H> + crate::core::proof_of_work::GrindOps<MC::C>, MC: MerkleChannel>
++    FriProver<'a, B, MC>
++{
+     /// Runs the commitment phase of FRI on one circle evaluation over a canonic circle domain.
+     ///
+     /// # Panics
+@@ -146,6 +148,12 @@ impl<'a, B: FriOps + MerkleOpsLifted<MC::H>, MC: MerkleChannel> FriProver<'a, B,
+         twiddles: &TwiddleTree<B>,
+     ) -> (Vec<FriInnerLayerProver<B, MC::H>>, LineEvaluation<B>) {
+         let mut layers = Vec::new();
++        let mut fold_round = 0usize;
++        let mut grind = |channel: &mut MC::C| {
++            crate::prover::round_pow::grind_round::<B, _>(channel, crate::core::round_pow::fold_bits(fold_round));
++            fold_round += 1;
++        };
++        grind(channel);
+         let folding_alpha = channel.draw_secure_felt();
+ 
+         let mut layer_evaluation = B::fold_circle_into_line(column, folding_alpha, twiddles);
+@@ -173,6 +181,7 @@ impl<'a, B: FriOps + MerkleOpsLifted<MC::H>, MC: MerkleChannel> FriProver<'a, B,
+         while line_log_size > last_layer_log_domain_size + config.fold_step {
+             let layer = FriInnerLayerProver::new(layer_evaluation, config.fold_step);
+             MC::mix_root(channel, layer.merkle_tree.root());
++            grind(channel);
+             let folding_alpha = channel.draw_secure_felt();
+             let alpha_sq_powers = squared_alpha_powers(folding_alpha, config.fold_step);
+             layer_evaluation = B::fold_line(&layer.evaluation, &alpha_sq_powers, twiddles);
+@@ -184,6 +193,7 @@ impl<'a, B: FriOps + MerkleOpsLifted<MC::H>, MC: MerkleChannel> FriProver<'a, B,
+         let last_fold_step = line_log_size - last_layer_log_domain_size;
+         let layer = FriInnerLayerProver::new(layer_evaluation, last_fold_step);
+         MC::mix_root(channel, layer.merkle_tree.root());
++        grind(channel);
+         let folding_alpha = channel.draw_secure_felt();
+         let alpha_sq_powers = squared_alpha_powers(folding_alpha, last_fold_step);
+         layer_evaluation = B::fold_line(&layer.evaluation, &alpha_sq_powers, twiddles);
+diff --git a/crates/stwo/src/prover/mod.rs b/crates/stwo/src/prover/mod.rs
+index 0a266df..83f7c77 100644
+--- a/crates/stwo/src/prover/mod.rs
++++ b/crates/stwo/src/prover/mod.rs
+@@ -22,6 +22,7 @@ pub mod line;
+ pub mod lookups;
+ pub mod mempool;
+ pub mod poly;
++pub mod round_pow;
+ pub mod secure_column;
+ pub mod vcs;
+ pub mod vcs_lifted;
+@@ -71,7 +72,8 @@ pub fn prove_ex<B: BackendForChannel<MC>, MC: MerkleChannel>(
+     tree_builder.commit(channel);
+     span.exit();
+ 
+-    // Draw OODS point.
++    // Draw OODS point (after the optional per-round proof of work).
++    round_pow::grind_round::<B, _>(channel, crate::core::round_pow::oods_bits());
+     let oods_point = CirclePoint::<SecureField>::get_random_point(channel);
+ 
+     let split_composition_log_size =
+diff --git a/crates/stwo/src/prover/pcs/mod.rs b/crates/stwo/src/prover/pcs/mod.rs
+index 706080e..3e9726f 100644
+--- a/crates/stwo/src/prover/pcs/mod.rs
++++ b/crates/stwo/src/prover/pcs/mod.rs
+@@ -209,6 +209,7 @@ impl<'a, B: BackendForChannel<MC>, MC: MerkleChannel> CommitmentSchemeProver<'a,
+         let columns = self.evaluations();
+         print_column_size_histogram::<B, MC>(&columns);
+         // Compute oods quotients for boundary constraints on the sampled points.
++        crate::prover::round_pow::grind_round::<B, _>(channel, crate::core::round_pow::batch_bits());
+         let quotients = compute_fri_quotients(
+             &columns,
+             &samples,
+diff --git a/crates/stwo/src/prover/pcs/quotient_ops.rs b/crates/stwo/src/prover/pcs/quotient_ops.rs
+index e472ee5..ea33d86 100644
+--- a/crates/stwo/src/prover/pcs/quotient_ops.rs
++++ b/crates/stwo/src/prover/pcs/quotient_ops.rs
+@@ -167,7 +167,6 @@ mod tests {
+     use rand::{Rng, SeedableRng};
+ 
+     use crate::core::channel::Blake2sChannel;
+-    use crate::core::circle::SECURE_FIELD_CIRCLE_GEN;
+     use crate::core::fields::m31::M31;
+     use crate::core::pcs::quotients::PointSample;
+     use crate::core::pcs::{CommitmentSchemeVerifier, PcsConfig, TreeVec};
+@@ -193,8 +192,8 @@ mod tests {
+         let eval = polynomial.evaluate(eval_domain);
+ 
+         let sample_points = [
+-            SECURE_FIELD_CIRCLE_GEN.mul(rng.random::<u128>()),
+-            SECURE_FIELD_CIRCLE_GEN.mul(rng.random::<u128>()),
++            crate::core::circle::CirclePoint::<crate::core::fields::qm31::SecureField>::get_point(rng.random::<u64>() as u128),
++            crate::core::circle::CirclePoint::<crate::core::fields::qm31::SecureField>::get_point(rng.random::<u64>() as u128),
+         ];
+         let samples = sample_points
+             .into_iter()
+@@ -265,8 +264,8 @@ mod tests {
+         let mut rng = SmallRng::seed_from_u64(0);
+         let mask_structure = (0..N_COLS).map(|_| rng.random_range(1..=2)).collect_vec();
+         let samples = [
+-            SECURE_FIELD_CIRCLE_GEN.mul(rng.random::<u128>()),
+-            SECURE_FIELD_CIRCLE_GEN.mul(rng.random::<u128>()),
++            crate::core::circle::CirclePoint::<crate::core::fields::qm31::SecureField>::get_point(rng.random::<u64>() as u128),
++            crate::core::circle::CirclePoint::<crate::core::fields::qm31::SecureField>::get_point(rng.random::<u64>() as u128),
+         ];
+         let sampled_points = vec![
+             (0..N_COLS)
+@@ -311,8 +310,8 @@ mod tests {
+         let simd_eval = CircleEvaluation::new(eval_domain, BaseColumn::from_cpu(&cpu_eval.values));
+ 
+         let sample_points = [
+-            SECURE_FIELD_CIRCLE_GEN.mul(rng.random::<u128>()),
+-            SECURE_FIELD_CIRCLE_GEN.mul(rng.random::<u128>()),
++            crate::core::circle::CirclePoint::<crate::core::fields::qm31::SecureField>::get_point(rng.random::<u64>() as u128),
++            crate::core::circle::CirclePoint::<crate::core::fields::qm31::SecureField>::get_point(rng.random::<u64>() as u128),
+         ];
+         let samples = sample_points
+             .into_iter()
+diff --git a/crates/stwo/src/prover/poly/circle/secure_poly.rs b/crates/stwo/src/prover/poly/circle/secure_poly.rs
+index 9a71bf4..41d412a 100644
+--- a/crates/stwo/src/prover/poly/circle/secure_poly.rs
++++ b/crates/stwo/src/prover/poly/circle/secure_poly.rs
+@@ -24,12 +24,7 @@ impl<B: PolyOps> SecureCirclePoly<B> {
+         &self,
+         point: CirclePoint<SecureField>,
+     ) -> [SecureField; SECURE_EXTENSION_DEGREE] {
+-        [
+-            self[0].eval_at_point(point),
+-            self[1].eval_at_point(point),
+-            self[2].eval_at_point(point),
+-            self[3].eval_at_point(point),
+-        ]
++        std::array::from_fn(|k| self[k].eval_at_point(point))
+     }
+ 
+     pub fn log_size(&self) -> u32 {
+@@ -54,13 +49,14 @@ impl<B: PolyOps> SecureCirclePoly<B> {
+     pub fn split_at_mid(self) -> (Self, Self) {
+         // To avoid cloning or copying, destructure self by-value so we can move the contents.
+         // NOTE: This requires `self` to be passed by value, not by reference!
+-        let [poly0, poly1, poly2, poly3] = self.0;
+-        let (left0, right0) = poly0.split_at_mid();
+-        let (left1, right1) = poly1.split_at_mid();
+-        let (left2, right2) = poly2.split_at_mid();
+-        let (left3, right3) = poly3.split_at_mid();
+-        let left = [left0, left1, left2, left3];
+-        let right = [right0, right1, right2, right3];
++        let mut left = Vec::with_capacity(SECURE_EXTENSION_DEGREE);
++        let mut right = Vec::with_capacity(SECURE_EXTENSION_DEGREE);
++        for poly in self.0 {
++            let (l, r) = poly.split_at_mid();
++            left.push(l);
++            right.push(r);
++        }
++        let (Ok(left), Ok(right)) = (left.try_into(), right.try_into()) else { unreachable!() };
+         (Self(left), Self(right))
+     }
+ }
+diff --git a/crates/stwo/src/prover/round_pow.rs b/crates/stwo/src/prover/round_pow.rs
+new file mode 100644
+index 0000000..0571b6f
+--- /dev/null
++++ b/crates/stwo/src/prover/round_pow.rs
+@@ -0,0 +1,13 @@
++//! Prover side of `core::round_pow`: grind, mix and record one round's nonce.
++use crate::core::channel::Channel;
++use crate::core::proof_of_work::GrindOps;
++use crate::core::round_pow;
++
++pub fn grind_round<B: GrindOps<C>, C: Channel>(channel: &mut C, bits: u32) {
++    if bits == 0 {
++        return;
++    }
++    let nonce = B::grind(channel, bits);
++    channel.mix_u64(nonce);
++    round_pow::record(nonce);
++}
+-- 
+2.53.0
+

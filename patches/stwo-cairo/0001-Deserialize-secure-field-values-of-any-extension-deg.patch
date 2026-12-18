@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RossKU <216238560+RossKU@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 14:44:14 +0900
+Subject: [PATCH] Deserialize secure field values of any extension degree
+
+---
+ crates/cairo-serialize/src/deserialize.rs | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/crates/cairo-serialize/src/deserialize.rs b/crates/cairo-serialize/src/deserialize.rs
+index bfca44c..09534cb 100644
+--- a/crates/cairo-serialize/src/deserialize.rs
++++ b/crates/cairo-serialize/src/deserialize.rs
+@@ -57,9 +57,10 @@ impl CairoDeserialize for BaseField {
+ 
+ impl CairoDeserialize for SecureField {
+     fn deserialize<'a>(data: &mut impl Iterator<Item = &'a FieldElement>) -> Self {
+-        let mut m31_values = [BaseField::from(0); 4];
++        let mut m31_values =
++            [BaseField::from(0); stwo::core::fields::qm31::SECURE_EXTENSION_DEGREE];
+         #[allow(clippy::needless_range_loop)]
+-        for i in 0..4 {
++        for i in 0..stwo::core::fields::qm31::SECURE_EXTENSION_DEGREE {
+             m31_values[i] = BaseField::deserialize(data);
+         }
+ 
+-- 
+2.53.0
+

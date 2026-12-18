@@ -6,6 +6,17 @@ pub mod covenants;
 mod data_stack;
 pub mod error;
 mod field;
+
+pub mod field_prices {
+    pub use crate::field::{
+        BATCH_INV_PER_ELEMENT, BIT_PRODUCT_FIXED, DEFINE_FIXED, FIELD_OP_FIXED, FOLD_FIXED, FOLD_GENERIC_PER_PAIR, FOLD_PER_PAIR,
+        VEC_FIXED, VEC_PER_BASE_MUL, VEC_PER_ELEMENT, VEC_WORD_PER_BASE_MUL, VEC_WORD_PER_ELEMENT, WORD_ADD, WORD_INV_PER_BASE_INV,
+        WORD_INV_PER_BASE_MUL, WORD_MUL,
+    };
+    pub use crate::opcodes::{
+        BLAKE2S_FIXED_UNITS, GATHER_FIXED_UNITS, GATHER_PER_ELEMENT_UNITS, MERKLE_MULTI_FIXED_UNITS, MERKLE_MULTI_PER_HASH_UNITS,
+    };
+}
 pub mod hex;
 pub mod opcodes;
 pub mod result;

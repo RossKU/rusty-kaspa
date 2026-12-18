@@ -1,7 +1,7 @@
 #[macro_use]
 mod macros;
 use crate::MAX_SCRIPT_ELEMENT_SIZE;
-use crate::field::{Field, FieldOp};
+use crate::field::{Field, FieldOp, VecOp};
 use crate::zk_precompiles::{parse_tag, verify_zk};
 use crate::{
     LOCK_TIME_THRESHOLD, MAX_TX_IN_SEQUENCE_NUM, NO_COST_OPCODE, SEQUENCE_LOCK_TIME_DISABLED, SEQUENCE_LOCK_TIME_MASK, ScriptSource,
@@ -108,16 +108,47 @@ impl HashOpcodePricing {
             }
         }
     }
+
+    fn hash32(self, parts: [&[u8]; 3]) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        match self {
+            Self::Blake2b => {
+                let mut state = Params::new().hash_length(32).to_state();
+                parts.iter().for_each(|p| _ = state.update(p));
+                out.copy_from_slice(&state.finalize().as_bytes()[..32]);
+            }
+            Self::Blake2s => {
+                let mut state = blake2::Blake2s256::new();
+                parts.iter().for_each(|p| state.update(p));
+                out.copy_from_slice(&state.finalize()[..32]);
+            }
+            Self::Blake3 => {
+                let mut state = blake3::Hasher::new();
+                parts.iter().for_each(|p| _ = state.update(p));
+                out.copy_from_slice(&state.finalize().as_bytes()[..32]);
+            }
+            Self::Sha256 => {
+                let mut state = Sha256::new();
+                parts.iter().for_each(|p| state.update(p));
+                out.copy_from_slice(&state.finalize()[..32]);
+            }
+        }
+        out
+    }
 }
 
 const CHAIN_UNITS_PER_BLOCK: [u64; 4] = [1200, 900, 800, 1100];
+pub const BLAKE2S_FIXED_UNITS: u64 = 1500;
 
 fn field_op<T: VerifiableTransaction, Reused: SigHashReusedValues>(vm: &mut TxScriptEngine<T, Reused>, op: FieldOp) -> OpCodeResult {
     let (a, b) = match op {
-        FieldOp::Inv => (vm.dstack.pop_raw::<1>()?[0].to_vec(), vec![]),
+        FieldOp::Inv => {
+            let [a] = vm.dstack.pop_raw()?;
+            (a, Default::default())
+        }
         _ => {
             let [a, b] = vm.dstack.pop_raw()?;
-            (a.to_vec(), b.to_vec())
+            (a, b)
         }
     };
     let field = vm.field.take().ok_or_else(|| TxScriptError::InvalidState("no field defined".to_string()))?;
@@ -125,6 +156,122 @@ fn field_op<T: VerifiableTransaction, Reused: SigHashReusedValues>(vm: &mut TxSc
     let out = field.apply(op, &a, &b)?;
     vm.field = Some(field);
     vm.dstack.push(out.into())
+}
+
+fn with_field<T: VerifiableTransaction, Reused: SigHashReusedValues>(
+    vm: &mut TxScriptEngine<T, Reused>,
+    f: impl FnOnce(&mut TxScriptEngine<T, Reused>, &Field) -> OpCodeResult,
+) -> OpCodeResult {
+    let field = vm.field.take().ok_or_else(|| TxScriptError::InvalidState("no field defined".to_string()))?;
+    let r = f(vm, &field);
+    vm.field = Some(field);
+    r
+}
+
+fn vec_count(n: i64) -> Result<usize, TxScriptError> {
+    match usize::try_from(n) {
+        Ok(n) if (1..=MAX_SCRIPT_ELEMENT_SIZE).contains(&n) => Ok(n),
+        _ => Err(TxScriptError::InvalidState(format!("vector element count {n} outside 1..={MAX_SCRIPT_ELEMENT_SIZE}"))),
+    }
+}
+
+pub const MERKLE_MULTI_FIXED_UNITS: u64 = 5000;
+pub const MERKLE_MULTI_PER_HASH_UNITS: u64 = 700;
+pub const GATHER_FIXED_UNITS: u64 = 2500;
+pub const GATHER_PER_ELEMENT_UNITS: u64 = 5;
+
+fn merkle_multi_node_bound(k: u64, log_m: u32, depth: u32) -> u64 {
+    (1..=depth).fold(0u64, |acc, h| {
+        let live = if h <= log_m { k << (log_m - h) } else { k };
+        acc.saturating_add(live.min(1u64 << (depth - h)))
+    })
+}
+
+fn merkle_multi_verify<T: VerifiableTransaction, Reused: SigHashReusedValues>(vm: &mut TxScriptEngine<T, Reused>) -> OpCodeResult {
+    let [depth, shift, log_m, tag]: [i64; 4] = vm.dstack.pop_items()?;
+    let [leaves, positions, siblings, root] = vm.dstack.pop_raw()?;
+    let fail = |reason: String| Err(TxScriptError::InvalidState(reason));
+    let hash = match tag {
+        0 => HashOpcodePricing::Blake2b,
+        1 => HashOpcodePricing::Blake2s,
+        2 => HashOpcodePricing::Blake3,
+        3 => HashOpcodePricing::Sha256,
+        _ => return fail(format!("unknown Merkle hash tag {tag}")),
+    };
+    if !(1..=48).contains(&depth) || !(0..=depth).contains(&log_m) || !(0..=31).contains(&shift) {
+        return fail(format!("Merkle depth {depth}, coset 2^{log_m} or shift {shift} out of range"));
+    }
+    let (depth, shift, log_m) = (depth as u32, shift as u32, log_m as u32);
+    if root.len() != 32 || siblings.len() % 32 != 0 || positions.is_empty() || positions.len() % 4 != 0 {
+        return fail("Merkle root, siblings or positions have a malformed length".to_string());
+    }
+    let k = positions.len() / 4;
+    let m = 1usize << log_m;
+    let per = k.checked_mul(m).filter(|&km| leaves.len() % km == 0 && leaves.len() >= km);
+    let Some(km) = per else {
+        return fail(format!("{} leaf bytes do not split into {k} openings of {m} leaves", leaves.len()));
+    };
+    let leaf_len = leaves.len() / km;
+    let units = MERKLE_MULTI_FIXED_UNITS
+        .saturating_add(hash.chain_step_units(leaf_len).saturating_add(MERKLE_MULTI_PER_HASH_UNITS).saturating_mul(km as u64))
+        .saturating_add(
+            hash.chain_step_units(64)
+                .saturating_add(MERKLE_MULTI_PER_HASH_UNITS)
+                .saturating_mul(merkle_multi_node_bound(k as u64, log_m, depth)),
+        );
+    vm.consume_script_units(ScriptUnits(units))?;
+
+    let starts: Vec<u64> = positions.chunks_exact(4).map(|c| (u32::from_le_bytes([c[0], c[1], c[2], c[3]]) >> shift) as u64).collect();
+    if starts.iter().any(|&p| p >= 1u64 << (depth - log_m)) {
+        return fail("Merkle opening position outside the tree".to_string());
+    }
+    let mut level: Vec<(u64, [u8; 32])> = Vec::with_capacity(km);
+    let mut order: Vec<usize> = (0..k).collect();
+    order.sort_by_key(|&i| starts[i]);
+    for (n, &i) in order.iter().enumerate() {
+        let data = &leaves[i * m * leaf_len..(i + 1) * m * leaf_len];
+        if n > 0 && starts[order[n - 1]] == starts[i] {
+            let j = order[n - 1];
+            if leaves[j * m * leaf_len..(j + 1) * m * leaf_len] != *data {
+                return fail("two openings of the same leaves differ".to_string());
+            }
+            continue;
+        }
+        for (j, leaf) in data.chunks(leaf_len).enumerate() {
+            level.push(((starts[i] << log_m) + j as u64, hash.hash32([leaf, &[], &[]])));
+        }
+    }
+    let mut sib = siblings.chunks_exact(32);
+    let mut next: Vec<(u64, [u8; 32])> = Vec::with_capacity(level.len());
+    for _ in 0..depth {
+        next.clear();
+        let mut i = 0;
+        while i < level.len() {
+            let (idx, ref h) = level[i];
+            let parent = if idx & 1 == 0 && i + 1 < level.len() && level[i + 1].0 == idx + 1 {
+                i += 2;
+                hash.hash32([h, &level[i - 1].1, &[]])
+            } else {
+                i += 1;
+                let Some(s) = sib.next() else {
+                    return fail("Merkle siblings run out before the root".to_string());
+                };
+                match idx & 1 {
+                    0 => hash.hash32([h, s, &[]]),
+                    _ => hash.hash32([s, h, &[]]),
+                }
+            };
+            next.push((idx >> 1, parent));
+        }
+        std::mem::swap(&mut level, &mut next);
+    }
+    if sib.next().is_some() {
+        return fail("Merkle siblings left over after the root".to_string());
+    }
+    match level.as_slice() {
+        [(0, h)] if h.as_slice() == root.as_slice() => Ok(()),
+        _ => Err(TxScriptError::VerifyError),
+    }
 }
 
 pub(crate) struct OpCode<const CODE: u8> {
@@ -1531,7 +1678,7 @@ opcode_list! {
 
     opcode OpBlake2s<0xdb, 1>(self, vm) {
         let [data] = vm.dstack.pop_raw()?;
-        vm.consume_script_units(HashOpcodePricing::Blake2s.script_units_for_data(data.len()))?;
+        vm.consume_script_units(ScriptUnits(BLAKE2S_FIXED_UNITS.saturating_add(HashOpcodePricing::Blake2s.chain_step_units(data.len()))))?;
         vm.dstack.push(<blake2::Blake2s256 as blake2::Digest>::digest(&data).as_slice().into())
     }
 
@@ -1608,17 +1755,94 @@ opcode_list! {
         Ok(())
     }
 
-    opcode OpUnknown225<0xe1, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
+    opcode OpFieldDot<0xe1, 1>(self, vm) {
+        let [n, m]: [i64; 2] = vm.dstack.pop_items()?;
+        let [a, b] = vm.dstack.pop_raw()?;
+        let (n, m) = (vec_count(n)?, vec_count(m)?);
+        with_field(vm, |vm, field| {
+            vm.consume_script_units(ScriptUnits(field.vec_units(VecOp::Dot, &[a.len(), b.len()], &[n, m])?))?;
+            let out = field.dot(&a, &b, n, m)?;
+            vm.dstack.push(out.into())
+        })
+    }
     opcode OpFieldInv<0xe2, 1>(self, vm) field_op(vm, FieldOp::Inv)
 
-    opcode OpUnknown227<0xe3, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
+    opcode OpFieldBatchInv<0xe3, 1>(self, vm) {
+        let [n]: [i64; 1] = vm.dstack.pop_items()?;
+        let [v, w] = vm.dstack.pop_raw()?;
+        let n = vec_count(n)?;
+        with_field(vm, |vm, field| {
+            vm.consume_script_units(ScriptUnits(field.vec_units(VecOp::BatchInv, &[v.len(), w.len()], &[n])?))?;
+            let out = field.batch_inv(&v, &w, n)?;
+            vm.dstack.push(out.into())
+        })
+    }
     opcode OpUnknown228<0xe4, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpUnknown229<0xe5, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
-    opcode OpUnknown230<0xe6, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
-    opcode OpUnknown231<0xe7, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
-    opcode OpUnknown232<0xe8, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
-    opcode OpUnknown233<0xe9, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
-    opcode OpUnknown234<0xea, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
+    opcode OpFieldFold<0xe6, 1>(self, vm) {
+        let [pos]: [i64; 1] = vm.dstack.pop_items()?;
+        let [values, twiddles, alpha, expected] = vm.dstack.pop_raw()?;
+        let pos = usize::try_from(pos).map_err(|_| TxScriptError::InvalidState(format!("negative fold position {pos}")))?;
+        with_field(vm, |vm, field| {
+            let lens = [values.len(), twiddles.len(), alpha.len(), expected.len()];
+            vm.consume_script_units(ScriptUnits(field.vec_units(VecOp::Fold, &lens, &[])?))?;
+            let out = field.fold(&values, &twiddles, &alpha, &expected, pos)?;
+            vm.dstack.push(out.into())
+        })
+    }
+    opcode OpMerkleMultiVerify<0xe7, 1>(self, vm) merkle_multi_verify(vm)
+    opcode OpGather<0xe8, 1>(self, vm) {
+        let [width]: [i64; 1] = vm.dstack.pop_items()?;
+        let [src, idx] = vm.dstack.pop_raw()?;
+        let fail = |reason: String| Err(TxScriptError::InvalidState(reason));
+        let width = match usize::try_from(width) {
+            Ok(w) if (1..=MAX_SCRIPT_ELEMENT_SIZE).contains(&w) => w,
+            _ => return fail(format!("gather width {width} out of range")),
+        };
+        if src.len() % width != 0 || idx.is_empty() || idx.len() % 2 != 0 {
+            return fail(format!("gather of {} index bytes from {} bytes in elements of {width}", idx.len(), src.len()));
+        }
+        let count = idx.len() / 2;
+        if count.saturating_mul(width) > MAX_SCRIPT_ELEMENT_SIZE {
+            return fail("gather result exceeds the element size limit".to_string());
+        }
+        vm.consume_script_units(ScriptUnits(GATHER_FIXED_UNITS.saturating_add((count as u64).saturating_mul(GATHER_PER_ELEMENT_UNITS))))?;
+        let n_src = src.len() / width;
+        let mut out = Vec::with_capacity(count * width);
+        for c in idx.chunks(2) {
+            match u16::from_le_bytes([c[0], c[1]]) {
+                u16::MAX => out.resize(out.len() + width, 0),
+                i if (i as usize) < n_src => out.extend_from_slice(&src[i as usize * width..(i as usize + 1) * width]),
+                i => return fail(format!("gather index {i} outside {n_src} elements")),
+            }
+        }
+        vm.dstack.push(out.into())
+    }
+    opcode OpFieldReduce<0xe9, 1>(self, vm) {
+        let [n]: [i64; 1] = vm.dstack.pop_items()?;
+        let [bytes] = vm.dstack.pop_raw()?;
+        let n = vec_count(n)?;
+        with_field(vm, |vm, field| {
+            vm.consume_script_units(ScriptUnits(field.vec_units(VecOp::Reduce, &[bytes.len()], &[n])?))?;
+            let out = field.reduce(&bytes, n)?;
+            vm.dstack.push(out.into())
+        })
+    }
+    opcode OpFieldBitProduct<0xea, 1>(self, vm) {
+        let [q, lo, n, m]: [i64; 4] = vm.dstack.pop_items()?;
+        let [init, bases] = vm.dstack.pop_raw()?;
+        let (n, m) = (vec_count(n)?, vec_count(m)?);
+        let lo = match u32::try_from(lo) {
+            Ok(lo) if lo < 63 => lo,
+            _ => return Err(TxScriptError::InvalidState(format!("bit product offset {lo} out of range"))),
+        };
+        let q = u64::try_from(q).map_err(|_| TxScriptError::InvalidState(format!("bit product selector {q} is negative")))?;
+        with_field(vm, |vm, field| {
+            vm.consume_script_units(ScriptUnits(field.vec_units(VecOp::BitProduct, &[init.len(), bases.len()], &[n, m])?))?;
+            let out = field.bit_product(&init, &bases, q, lo, n, m)?;
+            vm.dstack.push(out.into())
+        })
+    }
     opcode OpUnknown235<0xeb, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpUnknown236<0xec, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpUnknown237<0xed, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
@@ -1776,15 +2000,8 @@ mod test {
     fn test_opcode_invalid() {
         let tests: Vec<Box<dyn OpCodeImplementation<PopulatedTransaction, SigHashReusedValuesUnsync>>> = vec![
             opcodes::OpUnknown202::empty().expect("Should accept empty"),
-            opcodes::OpUnknown225::empty().expect("Should accept empty"),
-            opcodes::OpUnknown227::empty().expect("Should accept empty"),
             opcodes::OpUnknown228::empty().expect("Should accept empty"),
             opcodes::OpUnknown229::empty().expect("Should accept empty"),
-            opcodes::OpUnknown230::empty().expect("Should accept empty"),
-            opcodes::OpUnknown231::empty().expect("Should accept empty"),
-            opcodes::OpUnknown232::empty().expect("Should accept empty"),
-            opcodes::OpUnknown233::empty().expect("Should accept empty"),
-            opcodes::OpUnknown234::empty().expect("Should accept empty"),
             opcodes::OpUnknown235::empty().expect("Should accept empty"),
             opcodes::OpUnknown236::empty().expect("Should accept empty"),
             opcodes::OpUnknown237::empty().expect("Should accept empty"),

@@ -176,7 +176,7 @@ fn vec_count(n: i64) -> Result<usize, TxScriptError> {
 }
 
 pub const MERKLE_MULTI_FIXED_UNITS: u64 = 5000;
-pub const MERKLE_MULTI_PER_HASH_UNITS: u64 = 700;
+pub const MERKLE_MULTI_PER_HASH_UNITS: u64 = 100;
 pub const GATHER_FIXED_UNITS: u64 = 2500;
 pub const GATHER_PER_ELEMENT_UNITS: u64 = 5;
 

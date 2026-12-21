@@ -142,6 +142,40 @@ fn keccak256_matches_the_standard() {
     }
 }
 
+fn op_keccak_f(state: &[u8]) -> Result<Vec<u8>, String> {
+    let mut s = vec![];
+    data(&mut s, state);
+    s.push(OpKeccakF1600);
+    eval(&s)
+}
+
+#[test]
+fn keccak_f1600_matches_the_standard() {
+    // The Keccak team's intermediate values: Keccak-f[1600] of the zero state, and of that.
+    let lanes = |v: &[u64]| v.iter().flat_map(|l| l.to_le_bytes()).collect::<Vec<u8>>();
+    let once = [
+        0xF1258F7940E1DDE7, 0x84D5CCF933C0478A, 0xD598261EA65AA9EE, 0xBD1547306F80494D, 0x8B284E056253D057, 0xFF97A42D7F8E6FD4,
+        0x90FEE5A0A44647C4, 0x8C5BDA0CD6192E76, 0xAD30A6F71B19059C, 0x30935AB7D08FFC64, 0xEB5AA93F2317D635, 0xA9A6E6260D712103,
+        0x81A57C16DBCF555F, 0x43B831CD0347C826, 0x01F22F1A11A5569F, 0x05E5635A21D9AE61, 0x64BEFEF28CC970F2, 0x613670957BC46611,
+        0xB87C5A554FD00ECB, 0x8C3EE88A1CCF32C8, 0x940C7922AE3A2614, 0x1841F924A2C509E4, 0x16F53526E70465C2, 0x75F644E97F30A13B,
+        0xEAF1FF7B5CECA249,
+    ];
+    let got = op_keccak_f(&[0; 200]).unwrap();
+    assert_eq!(got, lanes(&once));
+    let mut a = once;
+    keccak_f(&mut a);
+    assert_eq!(op_keccak_f(&got).unwrap(), lanes(&a));
+    let mut st = [0u64; 25];
+    for i in 0..25 {
+        st[i] = (i as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    let input = lanes(&st);
+    keccak_f(&mut st);
+    assert_eq!(op_keccak_f(&input).unwrap(), lanes(&st));
+    assert!(op_keccak_f(&[0; 199]).is_err());
+    assert!(op_keccak_f(&[0; 201]).is_err());
+}
+
 // ---------------------------------------------------------------- Poseidon2
 
 fn risc0_params() -> Vec<u8> {

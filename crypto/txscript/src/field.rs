@@ -17,6 +17,7 @@ pub const VEC_PER_ELEMENT: u64 = 10;
 pub const VEC_PER_BASE_MUL: u64 = 44;
 pub const VEC_WORD_PER_ELEMENT: u64 = 120;
 pub const VEC_WORD_PER_BASE_MUL: u64 = 2;
+pub const VEC_WORD_WIDE_PER_BASE_MUL: u64 = 4;
 pub const WORD_INV_PER_BASE_MUL: u64 = 2;
 pub const WORD_INV_PER_BASE_INV: u64 = 1350;
 pub const FIELD_OP_FIXED: u64 = 2900;
@@ -106,6 +107,7 @@ impl Field {
             && let Inner::Small(t) = &mut field.0
         {
             t.word = true;
+            t.wide = t.levels.len() == 1 && t.levels[0].0 > 4;
         }
         Ok(field)
     }
@@ -368,11 +370,13 @@ struct Tower<B: Base> {
     base: B,
     levels: Vec<(usize, Terms<B::E>)>,
     word: bool,
+    // one level of degree 5 or 6 on the word kernels (u128 accumulation): dearer vectors
+    wide: bool,
 }
 
 impl<B: Base> Tower<B> {
     fn new(base: B, mut desc: &[u8]) -> Result<Self, TxScriptError> {
-        let mut tower = Self { base, levels: vec![], word: false };
+        let mut tower = Self { base, levels: vec![], word: false, wide: false };
         let mut degree = 1usize;
         while let [k, rest @ ..] = desc {
             let next = degree.checked_mul(*k as usize).ok_or(TxScriptError::InvalidState("field degree overflows".to_string()))?;
@@ -575,7 +579,10 @@ impl<B: Base> Tower<B> {
 
     fn elem_units(&self, base_muls: u64) -> u64 {
         match self.word {
-            true => VEC_WORD_PER_ELEMENT.saturating_add(VEC_WORD_PER_BASE_MUL.saturating_mul(base_muls)),
+            true => {
+                let per = if self.wide { VEC_WORD_WIDE_PER_BASE_MUL } else { VEC_WORD_PER_BASE_MUL };
+                VEC_WORD_PER_ELEMENT.saturating_add(per.saturating_mul(base_muls))
+            }
             false => self.generic_elem_units(base_muls),
         }
     }

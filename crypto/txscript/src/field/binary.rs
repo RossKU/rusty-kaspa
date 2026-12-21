@@ -117,8 +117,8 @@ impl Base for Gf2k {
 }
 
 pub const BIN_ADD: u64 = 40;
-pub const BIN_MUL_64: u64 = 150;
-pub const BIN_MUL_128: u64 = 400;
+pub const BIN_MUL_64: u64 = 250;
+pub const BIN_MUL_128: u64 = 600;
 
 /// The fast form of a p = 2 tower whose first level is GF(2^64) or GF(2^128) as above; the
 /// generic tower stays for GF(2) operands alone, inversion and reduction.

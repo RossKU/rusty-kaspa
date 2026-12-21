@@ -1202,6 +1202,16 @@ pub fn binary_mixed_cases() -> Vec<Case> {
 
 pub fn keccak_cases() -> Vec<Case> {
     let mut cases = vec![];
+    let mut prelude = vec![];
+    data(&mut prelude, &(0..200u32).map(|i| (i * 37 + 11) as u8).collect::<Vec<u8>>());
+    cases.push(Case {
+        name: "KeccakF1600 permutation".into(),
+        prelude,
+        depth: 1,
+        body: vec![OpDup, OpKeccakF1600, OpDrop],
+        base: vec![OpDup, OpDrop],
+        n: 2000,
+    });
     for len in [32usize, 64, 135, 136, 512, 4096] {
         let mut prelude = vec![];
         data(&mut prelude, &vec![0x5a; len]);

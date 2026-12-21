@@ -35,6 +35,7 @@ indexmap.workspace = true
 itertools.workspace = true
 js-sys = { workspace = true, optional = true }
 kaspa-addresses.workspace = true
+keccak.workspace = true
 kaspa-consensus-core.workspace = true
 kaspa-hashes.workspace = true
 kaspa-txscript-errors = { workspace = true, features = ["std"] }

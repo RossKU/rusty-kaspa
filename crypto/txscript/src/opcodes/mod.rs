@@ -120,8 +120,9 @@ impl HashOpcodePricing {
     }
 }
 
-const CHAIN_UNITS_PER_BLOCK: [u64; 5] = [1200, 900, 800, 1100, 600];
-pub const KECCAK_FIXED_UNITS: u64 = 300;
+const CHAIN_UNITS_PER_BLOCK: [u64; 5] = [1200, 900, 800, 1100, 3000];
+pub const KECCAK_FIXED_UNITS: u64 = 1000;
+pub const KECCAK_F_UNITS: u64 = 1800;
 
 /// The hash of OpHashChain and OpMerkleMultiVerify, by tag: 0 to 3 as before, 4 Keccak-256,
 /// 5 and 6 the Poseidon2 instance of the defined field (compression; leaves by the overwrite
@@ -1907,7 +1908,19 @@ opcode_list! {
             vm.dstack.push(out.into())
         })
     }
-    opcode OpUnknown238<0xee, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
+    opcode OpKeccakF1600<0xee, 1>(self, vm) {
+        let [state] = vm.dstack.pop_raw()?;
+        if state.len() != 200 {
+            return Err(TxScriptError::InvalidState(format!("Keccak-f[1600] state of {} bytes, expected 200", state.len())));
+        }
+        vm.consume_script_units(ScriptUnits(KECCAK_F_UNITS))?;
+        let mut lanes = [0u64; 25];
+        for (l, c) in lanes.iter_mut().zip(state.chunks_exact(8)) {
+            *l = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        }
+        keccak::f1600(&mut lanes);
+        vm.dstack.push(lanes.iter().flat_map(|l| l.to_le_bytes()).collect::<Vec<u8>>().into())
+    }
     opcode OpUnknown239<0xef, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpUnknown240<0xf0, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpUnknown241<0xf1, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
@@ -2063,7 +2076,6 @@ mod test {
             opcodes::OpUnknown202::empty().expect("Should accept empty"),
             opcodes::OpUnknown228::empty().expect("Should accept empty"),
             opcodes::OpUnknown229::empty().expect("Should accept empty"),
-            opcodes::OpUnknown238::empty().expect("Should accept empty"),
             opcodes::OpUnknown239::empty().expect("Should accept empty"),
             opcodes::OpUnknown240::empty().expect("Should accept empty"),
             opcodes::OpUnknown241::empty().expect("Should accept empty"),

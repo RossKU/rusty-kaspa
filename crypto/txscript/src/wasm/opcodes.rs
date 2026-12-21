@@ -274,7 +274,7 @@ pub enum Opcodes {
     OpKeccak256 = 0xeb,
     OpPoseidon2Define = 0xec,
     OpPoseidon2 = 0xed,
-    OpUnknown238 = 0xee,
+    OpKeccakF1600 = 0xee,
     OpUnknown239 = 0xef,
     OpUnknown240 = 0xf0,
     OpUnknown241 = 0xf1,

@@ -4204,6 +4204,7 @@ dependencies = [
  "kaspa-txscript-errors",
  "kaspa-utils",
  "kaspa-wasm-core",
+ "keccak",
  "log",
  "num-bigint",
  "parking_lot",

@@ -272,7 +272,7 @@ fn scalar_reduce_word(s: &mut Vec<u8>) {
 fn reduce_in_script_matches_scalar_path_and_charges_before_work() {
     use kaspa_txscript::field_prices::{VEC_FIXED, VEC_PER_BASE_MUL, VEC_PER_ELEMENT};
     let mut rng = StdRng::seed_from_u64(11);
-    let mut digests: Vec<Vec<u8>> = (0..20).map(|_| (0..32).map(|_| rng.r#gen()).collect()).collect();
+    let mut digests: Vec<Vec<u8>> = (0..20).map(|_| (0..32).map(|_| rng.r#gen::<u8>()).collect()).collect();
     digests.push([P, 2 * P, u32::MAX, 0, P - 1, 1 << 31, 1, P + 1].iter().flat_map(|w| w.to_le_bytes()).collect());
     for d in &digests {
         let want: Vec<u8> = d.chunks(4).flat_map(|c| (u32::from_le_bytes(c.try_into().unwrap()) % P).to_le_bytes()).collect();
@@ -515,7 +515,7 @@ fn merkle_multi_verifies_openings_and_rejects_tampering() {
     for (depth, log_m, leaf_len, k, shift) in
         [(6u32, 0u32, 16usize, 1usize, 0u32), (6, 1, 16, 3, 2), (10, 2, 64, 9, 0), (12, 0, 1276, 5, 3)]
     {
-        let all: Vec<Vec<u8>> = (0..1usize << depth).map(|_| (0..leaf_len).map(|_| rng.r#gen()).collect()).collect();
+        let all: Vec<Vec<u8>> = (0..1usize << depth).map(|_| (0..leaf_len).map(|_| rng.r#gen::<u8>()).collect()).collect();
         let levels = tree(&all);
         let root = levels.last().unwrap()[0].clone();
         let mut positions: Vec<u32> = (0..k).map(|_| rng.gen_range(0..1u32 << (depth - log_m + shift))).collect();
@@ -578,7 +578,7 @@ fn merkle_multi_verifies_openings_and_rejects_tampering() {
 fn merkle_multi_price_depends_on_sizes_only() {
     let mut rng = StdRng::seed_from_u64(21);
     let depth = 10u32;
-    let all: Vec<Vec<u8>> = (0..1usize << depth).map(|_| (0..32).map(|_| rng.r#gen()).collect()).collect();
+    let all: Vec<Vec<u8>> = (0..1usize << depth).map(|_| (0..32).map(|_| rng.r#gen::<u8>()).collect()).collect();
     let levels = tree(&all);
     let root = levels.last().unwrap()[0].clone();
     let mut units = vec![];
@@ -598,7 +598,7 @@ fn merkle_multi_price_depends_on_sizes_only() {
 fn merkle_multi_single_opening_matches_hash_chain() {
     let mut rng = StdRng::seed_from_u64(3);
     let depth = 9u32;
-    let all: Vec<Vec<u8>> = (0..1usize << depth).map(|_| (0..48).map(|_| rng.r#gen()).collect()).collect();
+    let all: Vec<Vec<u8>> = (0..1usize << depth).map(|_| (0..48).map(|_| rng.r#gen::<u8>()).collect()).collect();
     let levels = tree(&all);
     let root = levels.last().unwrap()[0].clone();
     let q = 317u32;

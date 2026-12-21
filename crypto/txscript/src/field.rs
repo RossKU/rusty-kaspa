@@ -1,7 +1,13 @@
 use crate::TxScriptError;
 use num_bigint::BigUint;
 
+mod binary;
+mod poseidon2;
 mod word;
+
+pub use binary::{BIN_ADD, BIN_MUL_64, BIN_MUL_128};
+pub(crate) use poseidon2::Poseidon2;
+pub use poseidon2::{P2_DEFINE_FIXED, P2_DEFINE_PER_BYTE, P2_FIXED, P2_PER_EXT_CELL, P2_PER_INT_CELL, P2_PER_SBOX_MUL};
 
 const DEFINE_UNITS_PER_BYTE: u64 = 20;
 pub const DEFINE_FIXED: u64 = 10000;
@@ -41,11 +47,12 @@ pub enum FieldOp {
     Inv,
 }
 
-pub struct Field(Inner, Option<word::Word>);
+pub struct Field(Inner, Option<word::Word>, Option<Poseidon2>);
 
 enum Inner {
     Small(Tower<SmallP>),
     Big(Tower<BigUint>),
+    Binary(Box<binary::Binary>),
 }
 
 fn fail<T>(reason: &str) -> Result<T, TxScriptError> {
@@ -59,7 +66,15 @@ impl Field {
         if let Inner::Small(t) = &mut self.0 {
             t.word = false;
         }
+        if let Inner::Binary(b) = self.0 {
+            self.0 = Inner::Small(b.slow);
+        }
         self
+    }
+
+    #[cfg(test)]
+    fn has_binary_kernels(&self) -> bool {
+        matches!(self.0, Inner::Binary(_))
     }
 
     #[cfg(test)]
@@ -73,14 +88,20 @@ impl Field {
             return fail("field modulus must be at least 2");
         }
         let inner = match u64::try_from(&p) {
-            Ok(p) => Inner::Small(Tower::new(SmallP::new(p), levels)?),
+            Ok(p) => {
+                let slow = Tower::new(SmallP::new(p), levels)?;
+                match binary::recognize(&slow, levels) {
+                    Some(fast) => Inner::Binary(Box::new(binary::Binary { slow, fast })),
+                    None => Inner::Small(slow),
+                }
+            }
             Err(_) => Inner::Big(Tower::new(p, levels)?),
         };
         let word = match &inner {
             Inner::Small(t) => word::Word::recognize(t),
-            Inner::Big(_) => None,
+            _ => None,
         };
-        let mut field = Self(inner, word);
+        let mut field = Self(inner, word, None);
         if field.1.is_some()
             && let Inner::Small(t) = &mut field.0
         {
@@ -99,10 +120,29 @@ impl Field {
             .saturating_add(DEFINE_FIXED)
     }
 
+    /// Attaches a Poseidon2 instance over this field's base field (see poseidon2.rs).
+    pub fn define_poseidon2(&mut self, params: &[u8]) -> Result<(), TxScriptError> {
+        let p = match &self.0 {
+            Inner::Small(t) => t.base.p,
+            _ => 0,
+        };
+        self.2 = Some(Poseidon2::define(p, params)?);
+        Ok(())
+    }
+
+    pub fn poseidon2_define_units(len: usize) -> u64 {
+        Poseidon2::define_units(len)
+    }
+
+    pub(crate) fn poseidon2(&self) -> Result<&Poseidon2, TxScriptError> {
+        self.2.as_ref().ok_or_else(|| TxScriptError::InvalidState("no Poseidon2 instance defined".to_string()))
+    }
+
     pub fn units(&self, op: FieldOp, width: usize) -> Result<u64, TxScriptError> {
         match &self.0 {
             Inner::Small(t) => t.units(op, width),
             Inner::Big(t) => t.units(op, width),
+            Inner::Binary(b) => b.units(op, width),
         }
     }
 
@@ -113,6 +153,7 @@ impl Field {
                 None => t.apply(op, a, b),
             },
             Inner::Big(t) => t.apply(op, a, b),
+            Inner::Binary(k) => k.apply(op, a, b),
         }
     }
 
@@ -120,6 +161,7 @@ impl Field {
         match &self.0 {
             Inner::Small(t) => t.vec_units(op, lens, counts),
             Inner::Big(t) => t.vec_units(op, lens, counts),
+            Inner::Binary(k) => k.vec_units(op, lens, counts),
         }
     }
 
@@ -130,6 +172,7 @@ impl Field {
                 None => t.dot(a, b, n, m),
             },
             Inner::Big(t) => t.dot(a, b, n, m),
+            Inner::Binary(k) => k.dot(a, b, n, m),
         }
     }
 
@@ -140,6 +183,7 @@ impl Field {
                 None => t.batch_inv(v, w, n),
             },
             Inner::Big(t) => t.batch_inv(v, w, n),
+            Inner::Binary(k) => k.batch_inv(v, w, n),
         }
     }
 
@@ -147,6 +191,7 @@ impl Field {
         match &self.0 {
             Inner::Small(t) => t.reduce(bytes, n),
             Inner::Big(t) => t.reduce(bytes, n),
+            Inner::Binary(k) => k.slow.reduce(bytes, n),
         }
     }
 
@@ -157,6 +202,7 @@ impl Field {
                 None => t.bit_product(init, bases, q, lo, n, m),
             },
             Inner::Big(t) => t.bit_product(init, bases, q, lo, n, m),
+            Inner::Binary(k) => k.bit_product(init, bases, q, lo, n, m),
         }
     }
 
@@ -167,6 +213,7 @@ impl Field {
                 None => t.fold(values, twiddles, alpha, expected, pos),
             },
             Inner::Big(t) => t.fold(values, twiddles, alpha, expected, pos),
+            Inner::Binary(k) => k.fold(values, twiddles, alpha, expected, pos),
         }
     }
 }
@@ -956,14 +1003,24 @@ mod tests {
     fn word_test_towers() -> Vec<(u32, Vec<u8>, Vec<usize>, bool)> {
         let l = |k: u8, c: &[u32]| [&[k][..], &enc(c)].concat();
         let bb = 2013265921u32;
+        let kb = 2130706433u32;
         let composite = (1u32 << 30) + 1;
         vec![
             (P, [l(3, &[5, 0, 0]), l(2, &[P - 1, 0, 0, 0, 0, 0])].concat(), vec![1, 3, 6], true),
-            (P, [l(2, &[P - 1, 0]), l(3, &[0, 5, 0, 0, 0, 0])].concat(), vec![1, 2, 6], false),
+            (P, [l(2, &[P - 1, 0]), l(3, &[0, 5, 0, 0, 0, 0])].concat(), vec![1, 2, 6], true),
             (P, m31_levels(), vec![1, 2, 4], true),
             (P, l(2, &[P - 1, 0]), vec![1, 2], true),
             (P, l(3, &[5, 0, 0]), vec![1, 3], true),
-            (bb, l(4, &[bb - 11, 0, 0, 0]), vec![1, 4], false),
+            (bb, l(4, &[bb - 11, 0, 0, 0]), vec![1, 4], true),
+            (kb, l(4, &[3, 0, 0, 0]), vec![1, 4], true),
+            (P, l(4, &[P - 1, 0, 0, 0]), vec![1, 4], true),
+            (kb, l(5, &[3, 0, 0, 0, 0]), vec![1, 5], true),
+            (P, l(5, &[P - 1, 0, 0, 0, 0]), vec![1, 5], true),
+            (bb, l(6, &[bb - 1, 0, 0, 0, 0, 0]), vec![1, 6], true),
+            (P, l(6, &[5, 0, 0, 0, 0, 0]), vec![1, 6], true),
+            (kb, [l(2, &[3, 0]), l(3, &[1, 1, 0, 0, 0, 0])].concat(), vec![1, 2, 6], true),
+            (kb, [l(2, &[kb - 1, 0]), l(3, &[kb - 1, kb - 1, 0, 0, 0, 0])].concat(), vec![1, 2, 6], true),
+            (kb, l(5, &[3, 0, kb - 1, 0, 0]), vec![1, 5], false),
             (bb, [l(2, &[11, 0]), l(2, &[3, 7, 0, 0])].concat(), vec![1, 2, 4], true),
             (bb, [l(3, &[2, 0, 0]), l(2, &[5, 1, 0, 0, 0, 0])].concat(), vec![1, 3, 6], true),
             (P, [l(3, &[0, 0, 0]), l(2, &[0, 0, 0, 0, 0, 0])].concat(), vec![1, 3, 6], true),
@@ -1085,6 +1142,159 @@ mod tests {
         }
     }
 
+    fn binary_test_towers() -> Vec<(Vec<u8>, Vec<usize>, bool)> {
+        let w = |v: &[u64]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let gf64 = [&[64u8][..], &w(&[0x1b])].concat();
+        let gf128 = [&[128u8][..], &0x87u128.to_le_bytes()].concat();
+        vec![
+            (gf64.clone(), vec![1, 64], true),
+            ([&gf64[..], &[3], &w(&[1, 1, 0])].concat(), vec![1, 64, 192], true),
+            ([&gf64[..], &[2], &w(&[0x1234_5678_9abc_def1, 7])].concat(), vec![1, 64, 128], true),
+            (gf128.clone(), vec![1, 128], true),
+            ([&gf128[..], &[2], &[5u8], &[0; 15], &[0; 16]].concat(), vec![1, 128, 256], true),
+            ([&[64u8][..], &w(&[0])].concat(), vec![1, 64], true),
+            ([&[64u8][..], &w(&[0xffff_ffff])].concat(), vec![1, 64], true),
+            ([&[64u8][..], &w(&[1 << 32 | 1])].concat(), vec![1, 64], false),
+            ([&[128u8][..], &(u64::MAX as u128).to_le_bytes()].concat(), vec![1, 128], true),
+            ([&[32u8][..], &[0x8d, 0, 0, 0]].concat(), vec![1, 32], false),
+        ]
+    }
+
+    fn binary_element(rng: &mut StdRng, d: usize, special: u32) -> Vec<u8> {
+        let mut b: Vec<u8> = (0..d.div_ceil(8)).map(|_| rng.r#gen::<u8>()).collect();
+        match special {
+            1 => b.iter_mut().for_each(|x| *x = 0),
+            2 => b.iter_mut().enumerate().for_each(|(i, x)| *x = u8::from(i == 0)),
+            3 => b.iter_mut().for_each(|x| *x = 0xff),
+            _ => {}
+        }
+        if d % 8 != 0 {
+            *b.last_mut().unwrap() &= (1u8 << (d % 8)) - 1;
+            if special == 4 {
+                *b.last_mut().unwrap() |= 0x80;
+            }
+        }
+        b
+    }
+
+    #[test]
+    fn binary_kernels_match_the_generic_tower() {
+        let mut rng = StdRng::seed_from_u64(4243);
+        for (levels, degrees, recognized) in binary_test_towers() {
+            let fast = Field::define(&[2], &levels).unwrap();
+            assert_eq!(fast.has_binary_kernels(), recognized, "tower {levels:?}");
+            let slow = Field::define(&[2], &levels).unwrap().without_word_kernels();
+            let mut qrng = StdRng::seed_from_u64(levels.len() as u64);
+            let mut el = |d: usize| {
+                let special = if rng.gen_range(0..5) == 0 { rng.gen_range(1..5) } else { 0 };
+                binary_element(&mut rng, d, special)
+            };
+            let units_agree = |a: Result<u64, TxScriptError>, b: Result<u64, TxScriptError>| {
+                assert_eq!(a.as_ref().err(), b.as_ref().err(), "units {levels:?}");
+            };
+            for round in 0..30 {
+                for &da in &degrees {
+                    for &db in &degrees {
+                        let (a, b) = (el(da), el(db));
+                        for op in [FieldOp::Add, FieldOp::Sub, FieldOp::Mul] {
+                            assert_eq!(outcome(fast.apply(op, &a, &b)), outcome(slow.apply(op, &a, &b)), "{levels:?} da {da} db {db}");
+                            units_agree(fast.units(op, a.len().max(b.len())), slow.units(op, a.len().max(b.len())));
+                        }
+                        if round % 10 == 0 {
+                            assert_eq!(outcome(fast.apply(FieldOp::Inv, &a, &[])), outcome(slow.apply(FieldOp::Inv, &a, &[])));
+                        }
+                        let (n, m) = (1 + round % 7, 1 + round % 3);
+                        let av: Vec<u8> = (0..n * m).flat_map(|_| el(da)).collect();
+                        let bv: Vec<u8> = (0..n).flat_map(|_| el(db)).collect();
+                        assert_eq!(outcome(fast.dot(&av, &bv, n, m)), outcome(slow.dot(&av, &bv, n, m)), "dot {levels:?} da {da} db {db}");
+                        units_agree(
+                            fast.vec_units(VecOp::Dot, &[av.len(), bv.len()], &[n, m]),
+                            slow.vec_units(VecOp::Dot, &[av.len(), bv.len()], &[n, m]),
+                        );
+                        let init: Vec<u8> = (0..m).flat_map(|_| el(db)).collect();
+                        let q: u64 = qrng.r#gen::<u64>() >> (64 - 2 - n);
+                        assert_eq!(outcome(fast.bit_product(&init, &av, q, 2, n, m)), outcome(slow.bit_product(&init, &av, q, 2, n, m)));
+                        units_agree(
+                            fast.vec_units(VecOp::BitProduct, &[init.len(), av.len()], &[n, m]),
+                            slow.vec_units(VecOp::BitProduct, &[init.len(), av.len()], &[n, m]),
+                        );
+                    }
+                    let n = 1 + round % 6;
+                    let elems: Vec<Vec<u8>> = (0..n).map(|_| el(da)).collect();
+                    let v = elems.concat();
+                    let prod = elems[1..].iter().try_fold(elems[0].clone(), |acc, e| slow.apply(FieldOp::Mul, &acc, e));
+                    let wit = match (round % 3, prod.and_then(|x| slow.apply(FieldOp::Inv, &x, &[]))) {
+                        (0, _) | (_, Err(_)) => el(da),
+                        (_, Ok(inv)) => inv,
+                    };
+                    assert_eq!(outcome(fast.batch_inv(&v, &wit, n)), outcome(slow.batch_inv(&v, &wit, n)), "batch inv {levels:?} d {da}");
+                    units_agree(
+                        fast.vec_units(VecOp::BatchInv, &[v.len(), wit.len()], &[n]),
+                        slow.vec_units(VecOp::BatchInv, &[v.len(), wit.len()], &[n]),
+                    );
+                    for &dt in &degrees {
+                        let s = 1 + round % 3;
+                        let cnt = 1usize << s;
+                        let values: Vec<Vec<u8>> = (0..cnt).map(|_| el(da)).collect();
+                        let tw: Vec<u8> = (0..cnt - 1).flat_map(|_| el(dt)).collect();
+                        let alpha = el(*degrees.last().unwrap());
+                        let pos = round % cnt;
+                        let vals = values.concat();
+                        for exp in [&values[pos], &values[(pos + 1) % cnt]] {
+                            assert_eq!(
+                                outcome(fast.fold(&vals, &tw, &alpha, exp, pos)),
+                                outcome(slow.fold(&vals, &tw, &alpha, exp, pos)),
+                                "fold {levels:?} d {da} {dt}"
+                            );
+                        }
+                        let lens = [vals.len(), tw.len(), alpha.len(), values[pos].len()];
+                        units_agree(fast.vec_units(VecOp::Fold, &lens, &[]), slow.vec_units(VecOp::Fold, &lens, &[]));
+                    }
+                }
+                assert_eq!(outcome(fast.reduce(&[1, 2, 3, 4], 1)), outcome(slow.reduce(&[1, 2, 3, 4], 1)));
+            }
+            for bad in [vec![2u8], vec![0x80], vec![1, 0, 0]] {
+                let top = el(*degrees.last().unwrap());
+                assert_eq!(outcome(fast.apply(FieldOp::Mul, &bad, &top)), outcome(slow.apply(FieldOp::Mul, &bad, &top)));
+                let n = bad.len();
+                assert_eq!(outcome(fast.dot(&top.repeat(n), &bad, n, 1)), outcome(slow.dot(&top.repeat(n), &bad, n, 1)));
+            }
+        }
+    }
+
+    #[test]
+    fn binary_fields_match_reference_multiplication() {
+        let clmul_ref = |a: u128, b: u128, k: u32, r: u128| {
+            let (mut acc, mut x) = (0u128, a);
+            for i in 0..k {
+                if (b >> i) & 1 == 1 {
+                    acc ^= x;
+                }
+                let top = (x >> (k - 1)) & 1 == 1;
+                x = if k == 128 { x << 1 } else { (x << 1) & u64::MAX as u128 };
+                if top {
+                    x ^= r;
+                }
+            }
+            acc
+        };
+        let mut rng = StdRng::seed_from_u64(64);
+        for (k, r) in [(64u32, 0x1bu128), (128, 0x87), (64, 0xffff_ffff), (128, u64::MAX as u128)] {
+            let w = k as usize / 8;
+            let levels = [&[k as u8][..], &r.to_le_bytes()[..w]].concat();
+            let f = Field::define(&[2], &levels).unwrap();
+            assert!(f.has_binary_kernels());
+            for _ in 0..500 {
+                let (mut a, mut b) = (rng.r#gen::<u128>(), rng.r#gen::<u128>());
+                if k == 64 {
+                    (a, b) = (a & u64::MAX as u128, b & u64::MAX as u128);
+                }
+                let got = f.apply(FieldOp::Mul, &a.to_le_bytes()[..w], &b.to_le_bytes()[..w]).unwrap();
+                assert_eq!(got, clmul_ref(a, b, k, r).to_le_bytes()[..w], "k {k} r {r:#x}");
+            }
+        }
+    }
+
     #[test]
     #[ignore]
     fn word_kernel_timing_probe() {
@@ -1176,7 +1386,7 @@ mod tests {
             }
             let w = width_of(p);
             for (n, chunk) in [(1usize, 1usize), (8, 4), (3, 16), (2, 32), (5, 64), (1, 33)] {
-                let bytes: Vec<u8> = (0..n * chunk).map(|_| rng.r#gen()).collect();
+                let bytes: Vec<u8> = (0..n * chunk).map(|_| rng.r#gen::<u8>()).collect();
                 let got = f.reduce(&bytes, n).unwrap();
                 let want: Vec<u8> = bytes.chunks(chunk).flat_map(|c| limb(&(BigUint::from_bytes_le(c) % p), w)).collect();
                 assert_eq!(got, want, "reduce p {p} n {n} chunk {chunk}");

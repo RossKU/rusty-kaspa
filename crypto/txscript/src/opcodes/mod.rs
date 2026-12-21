@@ -58,6 +58,7 @@ enum HashOpcodePricing {
     Blake2s,
     Blake3,
     Sha256,
+    Keccak256,
 }
 
 impl HashOpcodePricing {
@@ -67,6 +68,7 @@ impl HashOpcodePricing {
             Self::Blake2s => 4,
             Self::Blake3 => 1,
             Self::Sha256 => 1,
+            Self::Keccak256 => 4,
         }
     }
 
@@ -80,33 +82,9 @@ impl HashOpcodePricing {
             Self::Blake2s => (64, 0, CHAIN_UNITS_PER_BLOCK[1]),
             Self::Blake3 => (64, 0, CHAIN_UNITS_PER_BLOCK[2]),
             Self::Sha256 => (64, 9, CHAIN_UNITS_PER_BLOCK[3]),
+            Self::Keccak256 => (136, 1, CHAIN_UNITS_PER_BLOCK[4]),
         };
         ((input_len + padding).div_ceil(block).max(1) as u64).saturating_mul(units_per_block)
-    }
-
-    fn hash(self, parts: [&[u8]; 3]) -> Vec<u8> {
-        match self {
-            Self::Blake2b => {
-                let mut state = Params::new().hash_length(32).to_state();
-                parts.iter().for_each(|p| _ = state.update(p));
-                state.finalize().as_bytes().to_vec()
-            }
-            Self::Blake2s => {
-                let mut state = blake2::Blake2s256::new();
-                parts.iter().for_each(|p| state.update(p));
-                state.finalize().to_vec()
-            }
-            Self::Blake3 => {
-                let mut state = blake3::Hasher::new();
-                parts.iter().for_each(|p| _ = state.update(p));
-                state.finalize().as_bytes().to_vec()
-            }
-            Self::Sha256 => {
-                let mut state = Sha256::new();
-                parts.iter().for_each(|p| state.update(p));
-                state.finalize().to_vec()
-            }
-        }
     }
 
     fn hash32(self, parts: [&[u8]; 3]) -> [u8; 32] {
@@ -132,12 +110,72 @@ impl HashOpcodePricing {
                 parts.iter().for_each(|p| state.update(p));
                 out.copy_from_slice(&state.finalize()[..32]);
             }
+            Self::Keccak256 => {
+                let mut state = sha3::Keccak256::new();
+                parts.iter().for_each(|p| state.update(p));
+                out.copy_from_slice(&state.finalize()[..32]);
+            }
         }
         out
     }
 }
 
-const CHAIN_UNITS_PER_BLOCK: [u64; 4] = [1200, 900, 800, 1100];
+const CHAIN_UNITS_PER_BLOCK: [u64; 5] = [1200, 900, 800, 1100, 600];
+pub const KECCAK_FIXED_UNITS: u64 = 300;
+
+/// The hash of OpHashChain and OpMerkleMultiVerify, by tag: 0 to 3 as before, 4 Keccak-256,
+/// 5 and 6 the Poseidon2 instance of the defined field (compression; leaves by the overwrite
+/// sponge, 5 as Plonky3's padding-free sponge, 6 with RISC Zero's zero-padded tail).
+#[derive(Copy, Clone)]
+enum ChainHash<'a> {
+    Bytes(HashOpcodePricing),
+    Poseidon2(&'a crate::field::Poseidon2, bool),
+}
+
+impl<'a> ChainHash<'a> {
+    fn of(tag: i64, field: Option<&'a Field>) -> Result<Self, TxScriptError> {
+        Ok(match tag {
+            0 => Self::Bytes(HashOpcodePricing::Blake2b),
+            1 => Self::Bytes(HashOpcodePricing::Blake2s),
+            2 => Self::Bytes(HashOpcodePricing::Blake3),
+            3 => Self::Bytes(HashOpcodePricing::Sha256),
+            4 => Self::Bytes(HashOpcodePricing::Keccak256),
+            5 | 6 => {
+                let field = field.ok_or_else(|| TxScriptError::InvalidState("no field defined".to_string()))?;
+                Self::Poseidon2(field.poseidon2()?, tag == 6)
+            }
+            _ => return Err(TxScriptError::InvalidState(format!("unknown hash tag {tag}"))),
+        })
+    }
+
+    fn step_units(self, input_len: usize) -> u64 {
+        match self {
+            Self::Bytes(h) => h.chain_step_units(input_len),
+            Self::Poseidon2(p, _) => p.units(),
+        }
+    }
+
+    fn leaf_units(self, len: usize) -> u64 {
+        match self {
+            Self::Bytes(h) => h.chain_step_units(len),
+            Self::Poseidon2(p, _) => p.units().saturating_mul(p.sponge_perms(len)),
+        }
+    }
+
+    fn hash32(self, parts: [&[u8]; 3]) -> Result<[u8; 32], TxScriptError> {
+        match self {
+            Self::Bytes(h) => Ok(h.hash32(parts)),
+            Self::Poseidon2(p, _) => p.compress(parts),
+        }
+    }
+
+    fn leaf32(self, data: &[u8]) -> Result<[u8; 32], TxScriptError> {
+        match self {
+            Self::Bytes(h) => Ok(h.hash32([data, &[], &[]])),
+            Self::Poseidon2(p, zero_tail) => p.sponge(data, zero_tail),
+        }
+    }
+}
 pub const BLAKE2S_FIXED_UNITS: u64 = 1500;
 
 fn field_op<T: VerifiableTransaction, Reused: SigHashReusedValues>(vm: &mut TxScriptEngine<T, Reused>, op: FieldOp) -> OpCodeResult {
@@ -188,16 +226,20 @@ fn merkle_multi_node_bound(k: u64, log_m: u32, depth: u32) -> u64 {
 }
 
 fn merkle_multi_verify<T: VerifiableTransaction, Reused: SigHashReusedValues>(vm: &mut TxScriptEngine<T, Reused>) -> OpCodeResult {
+    let field = vm.field.take();
+    let r = merkle_multi_verify_with(vm, field.as_ref());
+    vm.field = field;
+    r
+}
+
+fn merkle_multi_verify_with<T: VerifiableTransaction, Reused: SigHashReusedValues>(
+    vm: &mut TxScriptEngine<T, Reused>,
+    field: Option<&Field>,
+) -> OpCodeResult {
     let [depth, shift, log_m, tag]: [i64; 4] = vm.dstack.pop_items()?;
     let [leaves, positions, siblings, root] = vm.dstack.pop_raw()?;
     let fail = |reason: String| Err(TxScriptError::InvalidState(reason));
-    let hash = match tag {
-        0 => HashOpcodePricing::Blake2b,
-        1 => HashOpcodePricing::Blake2s,
-        2 => HashOpcodePricing::Blake3,
-        3 => HashOpcodePricing::Sha256,
-        _ => return fail(format!("unknown Merkle hash tag {tag}")),
-    };
+    let hash = ChainHash::of(tag, field)?;
     if !(1..=48).contains(&depth) || !(0..=depth).contains(&log_m) || !(0..=31).contains(&shift) {
         return fail(format!("Merkle depth {depth}, coset 2^{log_m} or shift {shift} out of range"));
     }
@@ -213,9 +255,9 @@ fn merkle_multi_verify<T: VerifiableTransaction, Reused: SigHashReusedValues>(vm
     };
     let leaf_len = leaves.len() / km;
     let units = MERKLE_MULTI_FIXED_UNITS
-        .saturating_add(hash.chain_step_units(leaf_len).saturating_add(MERKLE_MULTI_PER_HASH_UNITS).saturating_mul(km as u64))
+        .saturating_add(hash.leaf_units(leaf_len).saturating_add(MERKLE_MULTI_PER_HASH_UNITS).saturating_mul(km as u64))
         .saturating_add(
-            hash.chain_step_units(64)
+            hash.step_units(64)
                 .saturating_add(MERKLE_MULTI_PER_HASH_UNITS)
                 .saturating_mul(merkle_multi_node_bound(k as u64, log_m, depth)),
         );
@@ -238,7 +280,7 @@ fn merkle_multi_verify<T: VerifiableTransaction, Reused: SigHashReusedValues>(vm
             continue;
         }
         for (j, leaf) in data.chunks(leaf_len).enumerate() {
-            level.push(((starts[i] << log_m) + j as u64, hash.hash32([leaf, &[], &[]])));
+            level.push(((starts[i] << log_m) + j as u64, hash.leaf32(leaf)?));
         }
     }
     let mut sib = siblings.chunks_exact(32);
@@ -250,15 +292,15 @@ fn merkle_multi_verify<T: VerifiableTransaction, Reused: SigHashReusedValues>(vm
             let (idx, ref h) = level[i];
             let parent = if idx & 1 == 0 && i + 1 < level.len() && level[i + 1].0 == idx + 1 {
                 i += 2;
-                hash.hash32([h, &level[i - 1].1, &[]])
+                hash.hash32([h, &level[i - 1].1, &[]])?
             } else {
                 i += 1;
                 let Some(s) = sib.next() else {
                     return fail("Merkle siblings run out before the root".to_string());
                 };
                 match idx & 1 {
-                    0 => hash.hash32([h, s, &[]]),
-                    _ => hash.hash32([s, h, &[]]),
+                    0 => hash.hash32([h, s, &[]])?,
+                    _ => hash.hash32([s, h, &[]])?,
                 }
             };
             next.push((idx >> 1, parent));
@@ -272,6 +314,61 @@ fn merkle_multi_verify<T: VerifiableTransaction, Reused: SigHashReusedValues>(vm
         [(0, h)] if h.as_slice() == root.as_slice() => Ok(()),
         _ => Err(TxScriptError::VerifyError),
     }
+}
+
+fn hash_chain<T: VerifiableTransaction, Reused: SigHashReusedValues>(vm: &mut TxScriptEngine<T, Reused>, field: Option<&Field>) -> OpCodeResult {
+    let [index, steps, tag]: [i64; 3] = vm.dstack.pop_items()?;
+    let [prefix, x, data] = vm.dstack.pop_raw()?;
+    let fail = |reason: String| Err(TxScriptError::InvalidState(reason));
+    let hash = ChainHash::of(tag, field)?;
+    let n = x.len();
+    if !(1..=32).contains(&n) {
+        return fail(format!("hash chain value of {n} bytes, expected 1 to 32"));
+    }
+    let (Ok(index), Ok(steps)) = (u64::try_from(index), usize::try_from(steps)) else {
+        return fail(format!("negative hash chain index {index} or length {steps}"));
+    };
+    let tree = !data.is_empty();
+    if tree && data.len() != steps.saturating_mul(n) {
+        return fail(format!("{} bytes of siblings for {steps} steps of {n} bytes", data.len()));
+    }
+    if !prefix.is_empty() {
+        let (need, fits) = match tree {
+            true => (8, index <= u32::MAX as u64 && steps <= u32::MAX as usize),
+            false => (4, index.saturating_add(steps as u64) <= 1 << 32),
+        };
+        if prefix.len() < need || !fits {
+            return fail(format!("hash chain prefix of {} bytes cannot hold addresses from {index} over {steps} steps", prefix.len()));
+        }
+    }
+    let input_len = prefix.len() + if tree { 2 * n } else { n };
+    vm.consume_script_units(ScriptUnits(hash.step_units(input_len).saturating_mul(steps as u64)))?;
+    let mut prefix = prefix.to_vec();
+    let mut x = x.to_vec();
+    let p = prefix.len();
+    for k in 0..steps {
+        x = match tree {
+            true => {
+                if p > 0 {
+                    prefix[p - 8..p - 4].copy_from_slice(&(k as u32 + 1).to_be_bytes());
+                    prefix[p - 4..].copy_from_slice(&(index.checked_shr(k as u32 + 1).unwrap_or(0) as u32).to_be_bytes());
+                }
+                let sibling = &data[k * n..(k + 1) * n];
+                match k < 64 && (index >> k) & 1 == 1 {
+                    true => hash.hash32([&prefix, sibling, &x])?,
+                    false => hash.hash32([&prefix, &x, sibling])?,
+                }
+            }
+            false => {
+                if p > 0 {
+                    prefix[p - 4..].copy_from_slice(&((index + k as u64) as u32).to_be_bytes());
+                }
+                hash.hash32([&prefix, &x, &[]])?
+            }
+        }[..n]
+            .to_vec();
+    }
+    vm.dstack.push(x.into())
 }
 
 pub(crate) struct OpCode<const CODE: u8> {
@@ -1689,64 +1786,10 @@ opcode_list! {
     opcode OpFieldMul<0xde, 1>(self, vm) field_op(vm, FieldOp::Mul)
 
     opcode OpHashChain<0xdf, 1>(self, vm) {
-        let [index, steps, tag]: [i64; 3] = vm.dstack.pop_items()?;
-        let [prefix, x, data] = vm.dstack.pop_raw()?;
-        let fail = |reason: String| Err(TxScriptError::InvalidState(reason));
-        let hash = match tag {
-            0 => HashOpcodePricing::Blake2b,
-            1 => HashOpcodePricing::Blake2s,
-            2 => HashOpcodePricing::Blake3,
-            3 => HashOpcodePricing::Sha256,
-            _ => return fail(format!("unknown hash chain tag {tag}")),
-        };
-        let n = x.len();
-        if !(1..=32).contains(&n) {
-            return fail(format!("hash chain value of {n} bytes, expected 1 to 32"));
-        }
-        let (Ok(index), Ok(steps)) = (u64::try_from(index), usize::try_from(steps)) else {
-            return fail(format!("negative hash chain index {index} or length {steps}"));
-        };
-        let tree = !data.is_empty();
-        if tree && data.len() != steps.saturating_mul(n) {
-            return fail(format!("{} bytes of siblings for {steps} steps of {n} bytes", data.len()));
-        }
-        if !prefix.is_empty() {
-            let (need, fits) = match tree {
-                true => (8, index <= u32::MAX as u64 && steps <= u32::MAX as usize),
-                false => (4, index.saturating_add(steps as u64) <= 1 << 32),
-            };
-            if prefix.len() < need || !fits {
-                return fail(format!("hash chain prefix of {} bytes cannot hold addresses from {index} over {steps} steps", prefix.len()));
-            }
-        }
-        let input_len = prefix.len() + if tree { 2 * n } else { n };
-        vm.consume_script_units(ScriptUnits(hash.chain_step_units(input_len).saturating_mul(steps as u64)))?;
-        let mut prefix = prefix.to_vec();
-        let mut x = x.to_vec();
-        let p = prefix.len();
-        for k in 0..steps {
-            x = match tree {
-                true => {
-                    if p > 0 {
-                        prefix[p - 8..p - 4].copy_from_slice(&(k as u32 + 1).to_be_bytes());
-                        prefix[p - 4..].copy_from_slice(&(index.checked_shr(k as u32 + 1).unwrap_or(0) as u32).to_be_bytes());
-                    }
-                    let sibling = &data[k * n..(k + 1) * n];
-                    match k < 64 && (index >> k) & 1 == 1 {
-                        true => hash.hash([&prefix, sibling, &x]),
-                        false => hash.hash([&prefix, &x, sibling]),
-                    }
-                }
-                false => {
-                    if p > 0 {
-                        prefix[p - 4..].copy_from_slice(&((index + k as u64) as u32).to_be_bytes());
-                    }
-                    hash.hash([&prefix, &x, &[]])
-                }
-            }[..n]
-                .to_vec();
-        }
-        vm.dstack.push(x.into())
+        let field = vm.field.take();
+        let r = hash_chain(vm, field.as_ref());
+        vm.field = field;
+        r
     }
     opcode OpFieldDefine<0xe0, 1>(self, vm) {
         let [p, levels] = vm.dstack.pop_raw()?;
@@ -1843,9 +1886,27 @@ opcode_list! {
             vm.dstack.push(out.into())
         })
     }
-    opcode OpUnknown235<0xeb, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
-    opcode OpUnknown236<0xec, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
-    opcode OpUnknown237<0xed, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
+    opcode OpKeccak256<0xeb, 1>(self, vm) {
+        let [data] = vm.dstack.pop_raw()?;
+        let hash = HashOpcodePricing::Keccak256;
+        vm.consume_script_units(ScriptUnits(KECCAK_FIXED_UNITS.saturating_add(hash.chain_step_units(data.len()))))?;
+        vm.dstack.push(hash.hash32([&data, &[], &[]]).as_slice().into())
+    }
+    opcode OpPoseidon2Define<0xec, 1>(self, vm) {
+        let [params] = vm.dstack.pop_raw()?;
+        vm.consume_script_units(ScriptUnits(Field::poseidon2_define_units(params.len())))?;
+        let field = vm.field.as_mut().ok_or_else(|| TxScriptError::InvalidState("no field defined".to_string()))?;
+        field.define_poseidon2(&params)
+    }
+    opcode OpPoseidon2<0xed, 1>(self, vm) {
+        let [state] = vm.dstack.pop_raw()?;
+        with_field(vm, |vm, field| {
+            let p2 = field.poseidon2()?;
+            vm.consume_script_units(ScriptUnits(p2.units()))?;
+            let out = p2.apply(&state)?;
+            vm.dstack.push(out.into())
+        })
+    }
     opcode OpUnknown238<0xee, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpUnknown239<0xef, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpUnknown240<0xf0, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
@@ -2002,9 +2063,6 @@ mod test {
             opcodes::OpUnknown202::empty().expect("Should accept empty"),
             opcodes::OpUnknown228::empty().expect("Should accept empty"),
             opcodes::OpUnknown229::empty().expect("Should accept empty"),
-            opcodes::OpUnknown235::empty().expect("Should accept empty"),
-            opcodes::OpUnknown236::empty().expect("Should accept empty"),
-            opcodes::OpUnknown237::empty().expect("Should accept empty"),
             opcodes::OpUnknown238::empty().expect("Should accept empty"),
             opcodes::OpUnknown239::empty().expect("Should accept empty"),
             opcodes::OpUnknown240::empty().expect("Should accept empty"),

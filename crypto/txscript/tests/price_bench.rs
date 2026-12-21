@@ -742,18 +742,18 @@ pub struct ClassTower {
 }
 
 impl ClassTower {
-    fn packed(&self) -> bool {
+    pub fn packed(&self) -> bool {
         self.p == num_bigint::BigUint::from(2u8)
     }
-    fn width(&self) -> usize {
+    pub fn width(&self) -> usize {
         ((&self.p - 1u8).bits() as usize).div_ceil(8).max(1)
     }
-    fn define(&self, s: &mut Vec<u8>) {
+    pub fn define(&self, s: &mut Vec<u8>) {
         data(s, &self.p.to_bytes_le());
         data(s, &self.levels);
         s.push(OpFieldDefine);
     }
-    fn elems(&self, d: usize, n: usize, seed: u64) -> Vec<u8> {
+    pub fn elems(&self, d: usize, n: usize, seed: u64) -> Vec<u8> {
         let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
         let mut next = || {
             x ^= x << 13;
@@ -830,8 +830,12 @@ pub fn class_towers() -> Vec<ClassTower> {
 }
 
 pub fn class_cases(only: Option<&str>) -> Vec<Case> {
+    class_cases_of(class_towers(), only)
+}
+
+pub fn class_cases_of(towers: Vec<ClassTower>, only: Option<&str>) -> Vec<Case> {
     let mut cases = vec![];
-    for tw in class_towers() {
+    for tw in towers {
         if only.is_some_and(|o| !o.split(',').any(|x| x == tw.name)) {
             continue;
         }
@@ -1025,5 +1029,241 @@ fn relative_price_vs_time() {
     for c in cases {
         let (r, ratio) = measure_relative(&c);
         println!("REL {:44} units/op={:>11.1} ns/op={:>12.1} need/charged={:>7.3}", r.name, r.units, r.ns.median, 1.5 * ratio);
+    }
+}
+
+// ---------------------------------------------------------------- prototype: Poseidon2, Keccak, fast-path shapes, binary fields
+
+pub fn p3_instances() -> Vec<(String, u32, Vec<u8>)> {
+    let v: serde_json::Value = serde_json::from_str(include_str!("../test-data/poseidon2/p3_vectors.json")).unwrap();
+    v.as_array()
+        .unwrap()
+        .iter()
+        .map(|i| {
+            let p = i["p"].as_u64().unwrap() as u32;
+            (i["name"].as_str().unwrap().to_string(), p, kaspa_txscript::hex::decode(i["params"].as_str().unwrap()).unwrap())
+        })
+        .collect()
+}
+
+fn define_p2(s: &mut Vec<u8>, p: u32, levels: &[u8], params: &[u8]) {
+    data(s, &e4(p));
+    data(s, levels);
+    s.push(OpFieldDefine);
+    data(s, params);
+    s.push(OpPoseidon2Define);
+}
+
+pub fn poseidon2_cases(only: Option<&str>) -> Vec<Case> {
+    let mut cases = vec![];
+    for (name, p, params) in p3_instances() {
+        if only.is_some_and(|o| !name.contains(o)) {
+            continue;
+        }
+        let t = params[0] as usize;
+        let state: Vec<u8> = (0..t as u32).flat_map(|i| e4(i.wrapping_mul(2654435761) % p)).collect();
+        let mut prelude = vec![];
+        define_p2(&mut prelude, p, &[], &params);
+        data(&mut prelude, &state);
+        cases.push(Case {
+            name: format!("Poseidon2 {name}"),
+            prelude,
+            depth: 1,
+            body: vec![OpDup, OpPoseidon2, OpDrop],
+            base: vec![OpDup, OpDrop],
+            n: 2000,
+        });
+        let mut push = vec![];
+        data(&mut push, &params);
+        let mut prelude = vec![];
+        data(&mut prelude, &e4(p));
+        data(&mut prelude, &[]);
+        prelude.push(OpFieldDefine);
+        cases.push(Case {
+            name: format!("Poseidon2Define {name}"),
+            prelude,
+            depth: 0,
+            body: [push.clone(), vec![OpPoseidon2Define]].concat(),
+            base: [push, vec![OpDrop]].concat(),
+            n: 200,
+        });
+        // Merkle paths: 22 compressions (tag 5) in one OpHashChain, and one opening by
+        // OpMerkleMultiVerify with a one-block leaf (its sponge is the same compression).
+        let leaf: Vec<u8> = (0..8u32).flat_map(|i| e4((i * 7919 + 5) % p)).collect();
+        let sib: Vec<u8> = (0..22 * 8u32).flat_map(|i| e4((i * 104_729 + 1) % p)).collect();
+        for depth in [1usize, 22] {
+            let mut prelude = vec![];
+            define_p2(&mut prelude, p, &[], &params);
+            prelude.push(OpFalse);
+            data(&mut prelude, &leaf);
+            data(&mut prelude, &sib[..32 * depth]);
+            let mut args = vec![];
+            num(&mut args, 0x2a_5a5a & ((1 << depth) - 1));
+            num(&mut args, depth as i64);
+            num(&mut args, 5);
+            let picks = vec![0x52, OpPick, 0x52, OpPick, 0x52, OpPick];
+            let body = [picks.clone(), args.clone(), vec![OpHashChain, OpDrop]].concat();
+            let base = [picks, args, vec![Op2Drop, Op2Drop, Op2Drop]].concat();
+            cases.push(Case { name: format!("HashChain Poseidon2 {name} depth {depth}"), prelude, depth: 3, body, base, n: 400 });
+        }
+        let mut pre = vec![];
+        define_p2(&mut pre, p, &[], &params);
+        let mut s = pre.clone();
+        s.push(OpFalse);
+        data(&mut s, &leaf);
+        data(&mut s, &[]);
+        num(&mut s, 0);
+        num(&mut s, 1);
+        num(&mut s, 5);
+        s.push(OpHashChain);
+        let leaf_digest = eval_top(&s);
+        let mut s = pre.clone();
+        s.push(OpFalse);
+        data(&mut s, &leaf_digest);
+        data(&mut s, &sib);
+        num(&mut s, 0x2a_5a5a);
+        num(&mut s, 22);
+        num(&mut s, 5);
+        s.push(OpHashChain);
+        let root = eval_top(&s);
+        let mut prelude = pre;
+        data(&mut prelude, &leaf);
+        data(&mut prelude, &0x2a_5a5au32.to_le_bytes());
+        data(&mut prelude, &sib);
+        data(&mut prelude, &root);
+        let mut args = vec![];
+        num(&mut args, 22);
+        num(&mut args, 0);
+        num(&mut args, 0);
+        num(&mut args, 5);
+        let copies = vec![0x53, OpPick, 0x53, OpPick, 0x53, OpPick, 0x53, OpPick];
+        let body = [copies.clone(), args.clone(), vec![OpMerkleMultiVerify]].concat();
+        let base = [copies, args, vec![Op2Drop, Op2Drop, Op2Drop, Op2Drop]].concat();
+        cases.push(Case { name: format!("MerkleMulti Poseidon2 {name} d22 k1"), prelude, depth: 4, body, base, n: 300 });
+    }
+    cases
+}
+
+/// The new fast-path shapes (degree 4, 5 and 6 in one level, 2x3) and the binary path.
+pub fn proto_towers() -> Vec<ClassTower> {
+    use num_bigint::BigUint;
+    let b = |x: u64| BigUint::from(x);
+    let lvl = |k: u8, c: &[u64], w: usize| [vec![k], c.iter().flat_map(|v| v.to_le_bytes()[..w].to_vec()).collect()].concat();
+    let m31 = (1u64 << 31) - 1;
+    let bb = 2_013_265_921u64;
+    let kb = 2_130_706_433u64;
+    vec![
+        ClassTower { name: "BabyBear^4 x^4=11", p: b(bb), levels: lvl(4, &[11, 0, 0, 0], 4), degree: 4 },
+        ClassTower { name: "KoalaBear^4 x^4=3", p: b(kb), levels: lvl(4, &[3, 0, 0, 0], 4), degree: 4 },
+        ClassTower { name: "BabyBear^5 x^5=2", p: b(bb), levels: lvl(5, &[2, 0, 0, 0, 0], 4), degree: 5 },
+        ClassTower { name: "BabyBear^6 x^6=31", p: b(bb), levels: lvl(6, &[31, 0, 0, 0, 0, 0], 4), degree: 6 },
+        ClassTower { name: "M31^6 x^6=5", p: b(m31), levels: lvl(6, &[5, 0, 0, 0, 0, 0], 4), degree: 6 },
+        ClassTower {
+            name: "KoalaBear^6 2x3",
+            p: b(kb),
+            levels: [lvl(2, &[3, 0], 4), lvl(3, &[1, 1, 0, 0, 0, 0], 4)].concat(),
+            degree: 6,
+        },
+        ClassTower { name: "GF(2^64)", p: b(2), levels: [vec![64u8, 0x1b], vec![0; 7]].concat(), degree: 64 },
+        ClassTower {
+            name: "GF(2^64)^3",
+            p: b(2),
+            levels: [&[64u8, 0x1b][..], &[0; 7], &[3], &1u64.to_le_bytes(), &1u64.to_le_bytes(), &0u64.to_le_bytes()].concat(),
+            degree: 192,
+        },
+        ClassTower { name: "GF(2^128)", p: b(2), levels: [vec![128u8, 0x87], vec![0; 15]].concat(), degree: 128 },
+    ]
+}
+
+/// Binary towers: the top level times the first level (GF(2^64)^3 x GF(2^64)) and times GF(2).
+pub fn binary_mixed_cases() -> Vec<Case> {
+    let mut cases = vec![];
+    for tw in proto_towers().into_iter().filter(|t| t.packed()) {
+        let sub = tw.levels[0] as usize;
+        let n = 64usize;
+        for (what, d2) in [("first level", sub), ("GF(2)", 1)] {
+            if d2 == tw.degree {
+                continue;
+            }
+            let mut prelude = vec![];
+            tw.define(&mut prelude);
+            data(&mut prelude, &tw.elems(tw.degree, n, 1));
+            data(&mut prelude, &tw.elems(d2, n, 3));
+            let mut args = vec![];
+            num(&mut args, n as i64);
+            num(&mut args, 1);
+            let body = [vec![Op2Dup], args.clone(), vec![OpFieldDot, OpDrop]].concat();
+            let base = [vec![Op2Dup], args, vec![OpDrop, OpDrop, Op2Drop]].concat();
+            cases.push(Case { name: format!("Dot {} top x {what} n={n}", tw.name), prelude, depth: 2, body, base, n: 200 });
+        }
+    }
+    cases
+}
+
+pub fn keccak_cases() -> Vec<Case> {
+    let mut cases = vec![];
+    for len in [32usize, 64, 135, 136, 512, 4096] {
+        let mut prelude = vec![];
+        data(&mut prelude, &vec![0x5a; len]);
+        cases.push(Case {
+            name: format!("Keccak256 {len} B"),
+            prelude,
+            depth: 1,
+            body: vec![OpDup, OpKeccak256, OpDrop],
+            base: vec![OpDup, OpDrop],
+            n: if len > 2000 { 300 } else { 2000 },
+        });
+    }
+    for depth in [1usize, 22] {
+        let mut prelude = vec![];
+        prelude.push(OpFalse);
+        data(&mut prelude, &[0x11; 32]);
+        data(&mut prelude, &vec![0x22; 32 * depth]);
+        let mut args = vec![];
+        num(&mut args, 0x2a_5a5a & ((1 << depth) - 1));
+        num(&mut args, depth as i64);
+        num(&mut args, 4);
+        let picks = vec![0x52, OpPick, 0x52, OpPick, 0x52, OpPick];
+        let body = [picks.clone(), args.clone(), vec![OpHashChain, OpDrop]].concat();
+        let base = [picks, args, vec![Op2Drop, Op2Drop, Op2Drop]].concat();
+        cases.push(Case { name: format!("HashChain keccak depth {depth}"), prelude, depth: 3, body, base, n: 400 });
+    }
+    cases
+}
+
+#[test]
+fn proto_cases_run() {
+    for c in [class_cases_of(proto_towers(), None), binary_mixed_cases(), keccak_cases()].into_iter().flatten() {
+        let s = assemble(&c.prelude, c.depth, &c.body, 1);
+        assert!(run(&s).0, "{}", c.name);
+    }
+}
+
+#[test]
+fn poseidon2_cases_run() {
+    for c in poseidon2_cases(None) {
+        let s = assemble(&c.prelude, c.depth, &c.body, 1);
+        assert!(run(&s).0, "{}", c.name);
+    }
+}
+
+#[test]
+#[ignore]
+fn proto_price_vs_time() {
+    let only = std::env::var("BENCH_FIELDS").ok();
+    let sets = std::env::var("BENCH_SETS").unwrap_or_else(|_| "poseidon2".into());
+    let mut cases = vec![];
+    for set in sets.split(',') {
+        cases.extend(match set {
+            "poseidon2" => poseidon2_cases(only.as_deref()),
+            "keccak" => keccak_cases(),
+            "fields" => class_cases_of(proto_towers(), only.as_deref()),
+            "binary" => binary_mixed_cases(),
+            other => panic!("unknown set {other}"),
+        });
+    }
+    for c in cases {
+        let (r, ratio) = measure_relative(&c);
+        println!("REL {:52} units/op={:>11.1} ns/op={:>12.1} need/charged={:>7.3}", r.name, r.units, r.ns.median, 1.5 * ratio);
     }
 }

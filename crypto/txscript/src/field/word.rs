@@ -4,15 +4,19 @@ use crate::TxScriptError;
 const MAX_DEGREE: usize = 6;
 
 #[derive(Clone, Copy)]
-struct Modulus {
-    p: u64,
+pub(super) struct Modulus {
+    pub(super) p: u64,
     m: u64,
     r64: u64,
 }
 
 impl Modulus {
+    pub(super) fn new(p: u64) -> Self {
+        Self { p, m: ((1u128 << 64) / p as u128) as u64, r64: ((1u128 << 64) % p as u128) as u64 }
+    }
+
     #[inline(always)]
-    fn red(self, x: u64) -> u64 {
+    pub(super) fn red(self, x: u64) -> u64 {
         let q = ((x as u128).wrapping_mul(self.m as u128) >> 64) as u64;
         let r = x.wrapping_sub(q.wrapping_mul(self.p));
         if r >= self.p { r.wrapping_sub(self.p) } else { r }
@@ -63,6 +67,10 @@ pub(super) enum Word {
     S31(Shape<3, 1>),
     S22(Shape<2, 2>),
     S32(Shape<3, 2>),
+    S41(Shape<4, 1>),
+    S51(Shape<5, 1>),
+    S61(Shape<6, 1>),
+    S23(Shape<2, 3>),
 }
 
 macro_rules! each_shape {
@@ -72,6 +80,10 @@ macro_rules! each_shape {
             Word::S31($s) => $body,
             Word::S22($s) => $body,
             Word::S32($s) => $body,
+            Word::S41($s) => $body,
+            Word::S51($s) => $body,
+            Word::S61($s) => $body,
+            Word::S23($s) => $body,
         }
     };
 }
@@ -82,7 +94,7 @@ impl Word {
         if !(p > 1 << 24 && p < 1 << 31) || tower.base.w != 4 {
             return None;
         }
-        let md = Modulus { p, m: tower.base.m, r64: ((1u128 << 64) % p as u128) as u64 };
+        let md = Modulus::new(p);
         let binomial = |terms: &Vec<(usize, Vec<u64>)>| match terms.as_slice() {
             [] => Some(None),
             [(0, c)] => Some(Some(c.clone())),
@@ -108,6 +120,10 @@ impl Word {
             (3, 1) => Word::S31(mk(md, c1, &n2, n2_base)),
             (2, 2) => Word::S22(mk(md, c1, &n2, n2_base)),
             (3, 2) => Word::S32(mk(md, c1, &n2, n2_base)),
+            (4, 1) => Word::S41(mk(md, c1, &n2, n2_base)),
+            (5, 1) => Word::S51(mk(md, c1, &n2, n2_base)),
+            (6, 1) => Word::S61(mk(md, c1, &n2, n2_base)),
+            (2, 3) => Word::S23(mk(md, c1, &n2, n2_base)),
             _ => return None,
         })
     }
@@ -189,6 +205,9 @@ impl<const K1: usize, const K2: usize> Shape<K1, K2> {
 
     #[inline(always)]
     fn l1_mul(&self, a: &[u64], b: &[u64], out: &mut [u64]) {
+        if K1 > 4 {
+            return self.l1_mul_wide(a, b, out);
+        }
         let (a, b, out) = (&a[..K1], &b[..K1], &mut out[..K1]);
         let mut r = [0u64; 7];
         for i in 0..K1 {
@@ -202,6 +221,24 @@ impl<const K1: usize, const K2: usize> Shape<K1, K2> {
                 v = v.wrapping_add(self.c1.wrapping_mul(self.md.red(r[s + K1])));
             }
             out[s] = self.md.red(v);
+        }
+    }
+
+    // Degrees 5 and 6: a coefficient sums up to 6 products below 2^62, so it is kept in u128.
+    #[inline(always)]
+    fn l1_mul_wide(&self, a: &[u64], b: &[u64], out: &mut [u64]) {
+        let mut r = [0u128; 11];
+        for i in 0..K1 {
+            for j in 0..K1 {
+                r[i + j] += a[i].wrapping_mul(b[j]) as u128;
+            }
+        }
+        for s in 0..K1 {
+            let mut v = r[s];
+            if s + K1 < 2 * K1 - 1 {
+                v += self.c1.wrapping_mul(self.md.red_wide(r[s + K1])) as u128;
+            }
+            out[s] = self.md.red_wide(v);
         }
     }
 

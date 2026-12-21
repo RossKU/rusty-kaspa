@@ -1357,7 +1357,7 @@
     "OpHashChain with zero steps returns x"
   ],
   [
-    "0 'abc' 0 0 1 4",
+    "0 'abc' 0 0 1 7",
     "HASH_CHAIN",
     "",
     "UNKNOWN_ERROR",
@@ -4898,24 +4898,6 @@
     "IF 0xea ELSE 1 ENDIF",
     "",
     "INVALID_STACK_OPERATION"
-  ],
-  [
-    "1",
-    "IF 0xeb ELSE 1 ENDIF",
-    "",
-    "BAD_OPCODE"
-  ],
-  [
-    "1",
-    "IF 0xec ELSE 1 ENDIF",
-    "",
-    "BAD_OPCODE"
-  ],
-  [
-    "1",
-    "IF 0xed ELSE 1 ENDIF",
-    "",
-    "BAD_OPCODE"
   ],
   [
     "1",

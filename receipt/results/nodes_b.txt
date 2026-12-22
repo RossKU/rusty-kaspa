@@ -1,0 +1,133 @@
+node binary 955ad1fbbf12e38de274dbb177bbaf720ac460b4cb3ba06a29d3a5b15931dd1a env [] case env [STWO_OPS3=1 STWO_OPS3_INV=batch]
+node a switch: unset
+node b switch: unset
+
+running 1 test
+composition IR (vector): 1600 gates -> 1552 after folding (30 folded constants), 12 vector levels (36 vector ops, 1341 gates), 102 scalar tail gates (1 Horner chains replacing 110 gates), 0 vector eqs, 2 scalar eqs, V 1749 elements
+composition IR (vector): 1600 gates -> 1552 after folding (30 folded constants), 12 vector levels (36 vector ops, 1341 gates), 102 scalar tail gates (1 Horner chains replacing 110 gates), 0 vector eqs, 2 scalar eqs, V 1749 elements
+RN opcodes [("Dot", 417), ("Gather", 140), ("BitProduct", 494), ("FieldInv", 0), ("BatchInv", 0), ("Fold", 0), ("MultiVerify", 0), ("Reduce", 0)]
+RN case b: slot script 52510 B, payload 92456 B
+RN node A: network simnet version 2.1.0 peers ["127.0.0.1:56878"]
+RN node B: network simnet version 2.1.0 peers ["127.0.0.1:27100"]
+RN mined and matured 12 coinbase outputs
+RN TX slot genesis: id=1a2f7f540fd528fb8859054bec96768f991df0ab7c9f9c0e6461fa50db8f72a1 bytes=2089 calc_compute=17699 calc_transient=8356 calc_storage=48382 fee=50000000 budgets=[10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10] engine=["ok", "ok", "ok", "ok", "ok", "ok", "ok", "ok", "ok", "ok", "ok", "ok"]
+RN slot genesis: submitTransaction on A -> Ok(1a2f7f540fd528fb8859054bec96768f991df0ab7c9f9c0e6461fa50db8f72a1)
+RN slot genesis: relayed to B's mempool=true
+RN slot genesis: mempool A: fee=50000000 is_orphan=false node_storage_mass=48382 node_compute_mass=Some(17699)
+RN slot genesis: mempool B: fee=50000000 is_orphan=false node_storage_mass=48382 node_compute_mass=Some(17699)
+RN slot genesis: template: selected at poll 1, 2 txs including the coinbase; submitBlock Success block=20019673c6b3084cbdfc83fe6a5a139974a4a2779fcff4ced61b5231c991089a
+RN slot genesis: node A: block on selected chain=true accepted_by=Some(140e0fcc3d271e3145df3825c80d632d181429639c17e8597ecfa72b774f30c7) still in mempool=false
+RN slot genesis: node B: block on selected chain=true accepted_by=Some(140e0fcc3d271e3145df3825c80d632d181429639c17e8597ecfa72b774f30c7) still in mempool=false
+RN slot genesis: in B's copy of the block: node_storage_mass=48382 node_compute_mass=17699
+RN TX application genesis: id=512b748c9b955a3eca649f42ac8680bc10d66ea35defc804f40915d41f157e2d bytes=701 calc_compute=3911 calc_transient=2804 calc_storage=20102 fee=50000000 budgets=[10] engine=["ok"]
+RN application genesis: submitTransaction on A -> Ok(512b748c9b955a3eca649f42ac8680bc10d66ea35defc804f40915d41f157e2d)
+RN application genesis: relayed to B's mempool=true
+RN application genesis: mempool A: fee=50000000 is_orphan=false node_storage_mass=20102 node_compute_mass=Some(3911)
+RN application genesis: mempool B: fee=50000000 is_orphan=false node_storage_mass=20102 node_compute_mass=Some(3911)
+RN application genesis: template: selected at poll 1, 2 txs including the coinbase; submitBlock Success block=0295e67a4d49c464d0ef4465183d409be8307ede05d3893c1c238af3fac78604
+RN application genesis: node A: block on selected chain=true accepted_by=Some(41c5f5a6edc0edcb1c13670df040a37f9e221e9494146916329fd848fb30bc1e) still in mempool=false
+RN application genesis: node B: block on selected chain=true accepted_by=Some(41c5f5a6edc0edcb1c13670df040a37f9e221e9494146916329fd848fb30bc1e) still in mempool=false
+RN application genesis: in B's copy of the block: node_storage_mass=20102 node_compute_mass=3911
+RN slot covenant id 74a338d921524dbde9a6e5efc670e2762f0809b1f9b9a240d6739b871a17b8fc, target 0066923d84f65d1014b971d8e6b5416118c370bbbd6a95a11ec5a3373647f7c2
+RN fee probe 1000 sompi -> Rejected transaction bb5b0c8109f23702dbe270e9d28a1c735b7b4ea25859e9874dda6825ab172a48: transaction bb5b0c8109f23702dbe270e9d28a1c735b7b4ea25859e9874dda6825ab172a48 is not standard: transaction has 1000 fees which is under the required amount of 29375200 for compute mass 293752
+RN fee probe 29375199 sompi -> Err("Rejected transaction 466335236dd3c74705debcaf7426024f23e5740af6c109a97550f30411310197: transaction 466335236dd3c74705debcaf7426024f23e5740af6c109a97550f30411310197 is not standard: transaction has 29375199 fees which is under the required amount of 29375200 for compute mass 293752")
+RN TX serve 1: id=411ba1e84e323bcbcead6dab15776df0288c59036e08306d6c70a91dbd00790b bytes=145412 calc_compute=293752 calc_transient=581648 calc_storage=36176 fee=50000000 budgets=[1466, 10] engine=["ok", "ok"]
+RN serve 1: submitTransaction on A -> Ok(411ba1e84e323bcbcead6dab15776df0288c59036e08306d6c70a91dbd00790b)
+RN serve 1: relayed to B's mempool=true
+RN serve 1: mempool A: fee=50000000 is_orphan=false node_storage_mass=36176 node_compute_mass=Some(293752)
+RN serve 1: mempool B: fee=50000000 is_orphan=false node_storage_mass=36176 node_compute_mass=Some(293752)
+RN serve 1: template: selected at poll 1, 2 txs including the coinbase; submitBlock Success block=c1f6b8822083e6e89df9e725959e60317f69c60831ce17654811deab73ad2ba2
+RN serve 1: node A: block on selected chain=true accepted_by=Some(ad94261573de6590e49e013e18354939e5a54a720b33b3d36df9612c8b4a5f2a) still in mempool=false
+RN serve 1: node B: block on selected chain=true accepted_by=Some(ad94261573de6590e49e013e18354939e5a54a720b33b3d36df9612c8b4a5f2a) still in mempool=false
+RN serve 1: in B's copy of the block: node_storage_mass=36176 node_compute_mass=293752
+RN serve 1: slot on B [(TransactionOutpoint { transaction_id: 411ba1e84e323bcbcead6dab15776df0288c59036e08306d6c70a91dbd00790b, index: 0 }, 1000000000, Some(74a338d921524dbde9a6e5efc670e2762f0809b1f9b9a240d6739b871a17b8fc))]
+RN serve 1: receipt on B [(TransactionOutpoint { transaction_id: 411ba1e84e323bcbcead6dab15776df0288c59036e08306d6c70a91dbd00790b, index: 1 }, 100000000, Some(74a338d921524dbde9a6e5efc670e2762f0809b1f9b9a240d6739b871a17b8fc))]
+RN TX consume 1: id=c961aa3839a7fe3ec37655ecf0afe0bb3c36fcb5c3d298f144f9c15ba8fc685e bytes=590 calc_compute=1320 calc_transient=2360 calc_storage=9456 fee=50000000 budgets=[0, 0] engine=["ok", "ok"]
+RN consume 1: submitTransaction on A -> Ok(c961aa3839a7fe3ec37655ecf0afe0bb3c36fcb5c3d298f144f9c15ba8fc685e)
+RN consume 1: relayed to B's mempool=true
+RN consume 1: mempool A: fee=50000000 is_orphan=false node_storage_mass=9456 node_compute_mass=Some(1320)
+RN consume 1: mempool B: fee=50000000 is_orphan=false node_storage_mass=9456 node_compute_mass=Some(1320)
+RN consume 1: template: selected at poll 1, 2 txs including the coinbase; submitBlock Success block=1f17d72b10cefcbe402cb170e127004b34c42bbe2533ec05d367a8011e6dc070
+RN consume 1: node A: block on selected chain=true accepted_by=Some(b94ddb60ed76ed75518f00d5cb283a0d57ac62d3f13a679ba5f9d60bc2e40999) still in mempool=false
+RN consume 1: node B: block on selected chain=true accepted_by=Some(b94ddb60ed76ed75518f00d5cb283a0d57ac62d3f13a679ba5f9d60bc2e40999) still in mempool=false
+RN consume 1: in B's copy of the block: node_storage_mass=9456 node_compute_mass=1320
+RN consume 1: receipt left on B []
+RN TX serve 2 (minimum fee): id=737a97711507a6ee1f35b4a56f0e6eb4f1b7944029eca994802e85d4fdfbfee3 bytes=145412 calc_compute=293752 calc_transient=581648 calc_storage=29336 fee=29375200 budgets=[1466, 10] engine=["ok", "ok"]
+RN serve 2 (minimum fee): submitTransaction on A -> Ok(737a97711507a6ee1f35b4a56f0e6eb4f1b7944029eca994802e85d4fdfbfee3)
+RN serve 2 (minimum fee): relayed to B's mempool=true
+RN serve 2 (minimum fee): mempool A: fee=29375200 is_orphan=false node_storage_mass=29336 node_compute_mass=Some(293752)
+RN serve 2 (minimum fee): mempool B: fee=29375200 is_orphan=false node_storage_mass=29336 node_compute_mass=Some(293752)
+RN serve 2 (minimum fee): template: selected at poll 1, 2 txs including the coinbase; submitBlock Success block=f4be6429729cea1e5ea8c8a922d62e6a7b82a1edf562e083f7a2bd6742396a25
+RN serve 2 (minimum fee): node A: block on selected chain=true accepted_by=Some(b4e48f352551ac97d5767093c6e10e8a51d96da4dae4b8a8e0913c4413453816) still in mempool=false
+RN serve 2 (minimum fee): node B: block on selected chain=true accepted_by=Some(b4e48f352551ac97d5767093c6e10e8a51d96da4dae4b8a8e0913c4413453816) still in mempool=false
+RN serve 2 (minimum fee): in B's copy of the block: node_storage_mass=29336 node_compute_mass=293752
+RN TX consume 2: id=c7ba588fe04b622bff9c348c44094a43255ac48a63ad1c3f6127ed105329b760 bytes=590 calc_compute=1320 calc_transient=2360 calc_storage=3883 fee=50000000 budgets=[0, 0] engine=["ok", "ok"]
+RN consume 2: submitTransaction on A -> Ok(c7ba588fe04b622bff9c348c44094a43255ac48a63ad1c3f6127ed105329b760)
+RN consume 2: relayed to B's mempool=true
+RN consume 2: mempool A: fee=50000000 is_orphan=false node_storage_mass=3883 node_compute_mass=Some(1320)
+RN consume 2: mempool B: fee=50000000 is_orphan=false node_storage_mass=3883 node_compute_mass=Some(1320)
+RN consume 2: template: selected at poll 1, 2 txs including the coinbase; submitBlock Success block=6d6c693d1aec1d8adf3b7e1cf88968f52b0ddbc7f704aff9f0f96bc0fb7ef5a2
+RN consume 2: node A: block on selected chain=true accepted_by=Some(9e0894bfcc80caa5f56458fac794398cd16f27bfd99425334175aace5d6b2746) still in mempool=false
+RN consume 2: node B: block on selected chain=true accepted_by=Some(9e0894bfcc80caa5f56458fac794398cd16f27bfd99425334175aace5d6b2746) still in mempool=false
+RN consume 2: in B's copy of the block: node_storage_mass=3883 node_compute_mass=1320
+RN orphan: child to B, orphans forbidden -> Err("Rejected transaction b144ac76d16a1f51792cfb263ce8fb8da811dfe7408679a20d730f0be5486335: transaction b144ac76d16a1f51792cfb263ce8fb8da811dfe7408679a20d730f0be5486335 is an orphan where orphan is disallowed")
+RN orphan: child to B, orphans allowed -> Ok(b144ac76d16a1f51792cfb263ce8fb8da811dfe7408679a20d730f0be5486335)
+RN orphan: child in B's pool, is_orphan=Ok(true)
+RN orphan: parent to A -> Ok(2fbd96ad2cbbe5db97d895233b23e9ef8738cdefebbb8d0613980d55f73a7ebd)
+RN orphan: parent relayed to B=true, child promoted on B=true, child relayed to A=true
+RN orphan: template with both pending: parent=true child=false
+RN serve 3 (parent): template: selected at poll 1, 2 txs including the coinbase; submitBlock Success block=6338bb5f64020a06434601e19608df79a934c6521f5cc5cb02e64ff129daf9c0
+RN serve 3 (parent): node A: block on selected chain=true accepted_by=Some(ec3add8f0f234113579957a137a8db1dc8d9eed0ae06db5495ef87ceb58e43af) still in mempool=false
+RN serve 3 (parent): node B: block on selected chain=true accepted_by=Some(ec3add8f0f234113579957a137a8db1dc8d9eed0ae06db5495ef87ceb58e43af) still in mempool=false
+RN serve 3 (parent): in B's copy of the block: node_storage_mass=36176 node_compute_mass=293752
+RN serve 4 (child): already accepted while settling
+RN positive part done
+RN TX tampered proof (query data): id=e986be95bd06e3c00b757b4cc47880a511f53a2bfe66c652260fc6accde972ac bytes=145412 calc_compute=147152 calc_transient=581648 calc_storage=36176 fee=0 budgets=[1466, 10] engine=["trace tree 3 root: VerifyError", "ok"]
+RN NEG tampered proof (query data): mempool A -> Err("Rejected transaction e986be95bd06e3c00b757b4cc47880a511f53a2bfe66c652260fc6accde972ac: failed to verify the signature script: script ran, but verification failed")
+RN NEG tampered proof (query data): mempool B -> Err("Rejected transaction e986be95bd06e3c00b757b4cc47880a511f53a2bfe66c652260fc6accde972ac: failed to verify the signature script: script ran, but verification failed")
+RN NEG tampered proof (query data): forced into block f4a5f48fd48257058996bc8598c19ddf5cb0a4714752fdc71a7df6040c29e1a1: submitBlock Success
+RN NEG tampered proof (query data): node A: block on selected chain=Ok(false) transaction accepted_by=None
+RN NEG tampered proof (query data): node B: block on selected chain=Ok(false) transaction accepted_by=None
+RN TX tampered proof (setup data): id=439db0295c130d35647e0c06b3f7eac1cb0ec2e51cf5df83a8b5d233f60c52eb bytes=145412 calc_compute=147152 calc_transient=581648 calc_storage=36176 fee=0 budgets=[1466, 10] engine=["proof of work: VerifyError", "ok"]
+RN NEG tampered proof (setup data): mempool A -> Err("Rejected transaction 439db0295c130d35647e0c06b3f7eac1cb0ec2e51cf5df83a8b5d233f60c52eb: failed to verify the signature script: script ran, but verification failed")
+RN NEG tampered proof (setup data): mempool B -> Err("Rejected transaction 439db0295c130d35647e0c06b3f7eac1cb0ec2e51cf5df83a8b5d233f60c52eb: failed to verify the signature script: script ran, but verification failed")
+RN NEG tampered proof (setup data): forced into block 571f37e6b475e8b78a29fbf7b65b463d517f3ccd38d71f7f90c684c0ca8646fd: submitBlock Success
+RN NEG tampered proof (setup data): node A: block on selected chain=Ok(false) transaction accepted_by=None
+RN NEG tampered proof (setup data): node B: block on selected chain=Ok(false) transaction accepted_by=None
+RN TX receipt with a wrong digest: id=4fcf0abcd0d4d0e73a8b8827af0846ab9853998e227c3b7a3d09d92d193d51c2 bytes=145412 calc_compute=147152 calc_transient=581648 calc_storage=36176 fee=0 budgets=[1466, 10] engine=["receipt script: VerifyError", "ok"]
+RN NEG receipt with a wrong digest: mempool A -> Err("Rejected transaction 4fcf0abcd0d4d0e73a8b8827af0846ab9853998e227c3b7a3d09d92d193d51c2: failed to verify the signature script: script ran, but verification failed")
+RN NEG receipt with a wrong digest: mempool B -> Err("Rejected transaction 4fcf0abcd0d4d0e73a8b8827af0846ab9853998e227c3b7a3d09d92d193d51c2: failed to verify the signature script: script ran, but verification failed")
+RN NEG receipt with a wrong digest: forced into block 66ddd0a9700f312ce4698d2c902a996fb8f60e6b7d2b4fa18163bfdbf2849a53: submitBlock Success
+RN NEG receipt with a wrong digest: node A: block on selected chain=Ok(false) transaction accepted_by=None
+RN NEG receipt with a wrong digest: node B: block on selected chain=Ok(false) transaction accepted_by=None
+RN TX slot not recreated: id=4e1612e340224beceb24f4bb7eda75da9d297ef02462a7d34596295f0b2abd4b bytes=145325 calc_compute=146695 calc_transient=581300 calc_storage=32176 fee=0 budgets=[1466, 10] engine=["exactly two service outputs: VerifyError", "ok"]
+RN NEG slot not recreated: mempool A -> Err("Rejected transaction 4e1612e340224beceb24f4bb7eda75da9d297ef02462a7d34596295f0b2abd4b: failed to verify the signature script: script ran, but verification failed")
+RN NEG slot not recreated: mempool B -> Err("Rejected transaction 4e1612e340224beceb24f4bb7eda75da9d297ef02462a7d34596295f0b2abd4b: failed to verify the signature script: script ran, but verification failed")
+RN NEG slot not recreated: forced into block 7336a80d7bfa4df5671c35259650dc045dfba89ae6882e820be9aa816af9c4bb: submitBlock Success
+RN NEG slot not recreated: node A: block on selected chain=Ok(false) transaction accepted_by=None
+RN NEG slot not recreated: node B: block on selected chain=Ok(false) transaction accepted_by=None
+RN TX compute budget one unit short: id=9fffa7cee018a157c8e263b92e5f390126a6062b5438ad9eb93b76bbdcc3e694 bytes=145412 calc_compute=293752 calc_transient=581648 calc_storage=36176 fee=0 budgets=[1465, 10] engine=["ok", "ok"]
+RN NEG compute budget one unit short: mempool A -> Err("Rejected transaction 9fffa7cee018a157c8e263b92e5f390126a6062b5438ad9eb93b76bbdcc3e694: failed to verify the signature script: script units exceeded the amount committed in the input: used=14662075, limit=14659999")
+RN NEG compute budget one unit short: mempool B -> Err("Rejected transaction 9fffa7cee018a157c8e263b92e5f390126a6062b5438ad9eb93b76bbdcc3e694: failed to verify the signature script: script units exceeded the amount committed in the input: used=14662075, limit=14659999")
+RN NEG compute budget one unit short: forced into block 76bc1f8fe3a48716903cb1e48ba31c31f18640840469f7809ea7d6e643967566: submitBlock Success
+RN NEG compute budget one unit short: node A: block on selected chain=Ok(false) transaction accepted_by=None
+RN NEG compute budget one unit short: node B: block on selected chain=Ok(false) transaction accepted_by=None
+RN TX consumer with a wrong digest: id=6fed6c9cb79d02c8cc0dc9a7b3a99f7935a1f5f18f5a528bc9ae80cda48f5e9d bytes=840 calc_compute=1940 calc_transient=3360 calc_storage=10858 fee=0 budgets=[0, 0, 0] engine=["ok", "ok", "service statement: VerifyError"]
+RN NEG consumer with a wrong digest: mempool A -> Err("Rejected transaction 6fed6c9cb79d02c8cc0dc9a7b3a99f7935a1f5f18f5a528bc9ae80cda48f5e9d: failed to verify the signature script: script ran, but verification failed")
+RN NEG consumer with a wrong digest: mempool B -> Err("Rejected transaction 6fed6c9cb79d02c8cc0dc9a7b3a99f7935a1f5f18f5a528bc9ae80cda48f5e9d: failed to verify the signature script: script ran, but verification failed")
+RN NEG consumer with a wrong digest: forced into block 9eaba3b6155369097aa14d0bfcd43c0ad8450a9a64425e02ecd702d64191b85a: submitBlock Success
+RN NEG consumer with a wrong digest: node A: block on selected chain=Ok(false) transaction accepted_by=None
+RN NEG consumer with a wrong digest: node B: block on selected chain=Ok(false) transaction accepted_by=None
+RN TX control: id=9fffa7cee018a157c8e263b92e5f390126a6062b5438ad9eb93b76bbdcc3e694 bytes=145412 calc_compute=293752 calc_transient=581648 calc_storage=36176 fee=50000000 budgets=[1466, 10] engine=["ok", "ok"]
+RN control: valid serve: forced into block 0b915c0697ac03852adacd37ac5c764989890fe9b160cafa25fd111cddafb3c7: submitBlock Success
+RN control: valid serve: node A: block on selected chain=true accepted_by=Some(1709ea1b4922f64d7ae54f21f459d85333bd3eb629c462d00377c71081c960e9) still in mempool=false
+RN control: valid serve: node B: block on selected chain=true accepted_by=Some(1709ea1b4922f64d7ae54f21f459d85333bd3eb629c462d00377c71081c960e9) still in mempool=false
+RN control: valid serve: in B's copy of the block: node_storage_mass=36176 node_compute_mass=293752
+RN slot at the end, A [(TransactionOutpoint { transaction_id: 9fffa7cee018a157c8e263b92e5f390126a6062b5438ad9eb93b76bbdcc3e694, index: 0 }, 1000000000, Some(74a338d921524dbde9a6e5efc670e2762f0809b1f9b9a240d6739b871a17b8fc))]
+RN slot at the end, B [(TransactionOutpoint { transaction_id: 9fffa7cee018a157c8e263b92e5f390126a6062b5438ad9eb93b76bbdcc3e694, index: 0 }, 1000000000, Some(74a338d921524dbde9a6e5efc670e2762f0809b1f9b9a240d6739b871a17b8fc))]
+RN CASE b ALL PASSED
+test receipt_on_nodes ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; 
+
+DRIVER EXIT 0

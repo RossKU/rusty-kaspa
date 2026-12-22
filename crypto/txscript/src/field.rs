@@ -77,6 +77,8 @@ impl Field {
             Err(_) => Inner::Big(Tower::new(p, levels)?),
         };
         let word = match &inner {
+            // Measurement only: STWO_NO_WORD_KERNELS=1 turns off the 31-bit speedup and its prices.
+            Inner::Small(_) if std::env::var_os("STWO_NO_WORD_KERNELS").is_some_and(|v| v == "1") => None,
             Inner::Small(t) => word::Word::recognize(t),
             Inner::Big(_) => None,
         };

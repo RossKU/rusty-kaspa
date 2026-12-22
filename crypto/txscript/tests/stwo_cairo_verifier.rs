@@ -20,7 +20,9 @@ use kaspa_txscript::{
 use kaspa_txscript_errors::TxScriptError;
 use serde_json::Value;
 
-const WIDTH: usize = 5;
+fn width() -> usize {
+    std::env::var("STWO_WIDTH").ok().and_then(|v| v.parse().ok()).unwrap_or(5)
+}
 pub const VALUE: u64 = 1_000_000_000;
 pub const FEE: u64 = 50_000_000;
 const GROUP_FIELDS: [&str; 5] = ["d", "e", "f", "a", "b"];
@@ -339,9 +341,73 @@ struct Group {
 struct Slot {
     name: Option<String>,
     width: usize,
+    k: Option<Vec<u8>>,
 }
 
 const FAIL_BASE: i64 = 1_000_000_000;
+
+/// Opcode ablation switches (env STWO_ABL=comma list or "all"): each removed opcode is replaced in
+/// the generated script by #1195 base opcodes plus payload witnesses.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Abl {
+    pub dot: bool,
+    pub batch_inv: bool,
+    pub fold: bool,
+    pub merkle: bool,
+    pub gather: bool,
+    pub reduce: bool,
+    pub bit_product: bool,
+    /// BatchInv replacement uses native OpFieldInv per element instead of payload witnesses.
+    pub native_inv: bool,
+    /// Fold replacement: scalar per-pair folding instead of the linear-weights path.
+    pub fold_scalar: bool,
+    /// Composition check: scalar emit_ir instead of emit_ir_vec.
+    pub ir_scalar: bool,
+}
+
+thread_local! {
+    static ABL: std::cell::Cell<Abl> = const { std::cell::Cell::new(Abl {
+        dot: false, batch_inv: false, fold: false, merkle: false, gather: false, reduce: false, bit_product: false,
+        native_inv: false, fold_scalar: false, ir_scalar: false,
+    }) };
+}
+
+pub fn abl() -> Abl {
+    ABL.with(|c| c.get())
+}
+
+pub fn abl_from_env() -> Abl {
+    let list = std::env::var("STWO_ABL").unwrap_or_default();
+    let has = |n: &str| list.split(',').any(|x| x.trim() == n || x.trim() == "all");
+    Abl {
+        dot: has("dot"),
+        batch_inv: has("batchinv"),
+        fold: has("fold"),
+        merkle: has("merkle"),
+        gather: has("gather"),
+        reduce: has("reduce"),
+        bit_product: has("bitproduct"),
+        native_inv: std::env::var("STWO_ABL_INV").is_ok_and(|v| v == "native"),
+        fold_scalar: std::env::var("STWO_ABL_FOLD").is_ok_and(|v| v == "scalar"),
+        ir_scalar: std::env::var("STWO_ABL_IR").is_ok_and(|v| v == "scalar"),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Sel<'a> {
+    Const(u64),
+    Name(&'a str),
+}
+
+fn is_zero_el(e: &[u8]) -> bool {
+    e.iter().all(|b| *b == 0)
+}
+fn is_one_el(e: &[u8]) -> bool {
+    e.len() >= 4 && e[..4] == e4(1)[..] && is_zero_el(&e[4..])
+}
+fn is_mone_el(e: &[u8]) -> bool {
+    e.len() >= 4 && e[..4] == e4(P - 1)[..] && is_zero_el(&e[4..])
+}
 
 #[derive(Clone)]
 struct G {
@@ -349,6 +415,7 @@ struct G {
     st: Vec<Slot>,
     debug: bool,
     checks: Vec<String>,
+    labels: Vec<(usize, String)>,
     sections: Vec<(&'static str, usize)>,
     base: usize,
     marks: Vec<(String, usize)>,
@@ -368,12 +435,13 @@ pub struct WSite {
 
 impl G {
     fn new(debug: bool, inputs: &[(&str, usize)]) -> Self {
-        let st = inputs.iter().map(|(n, w)| Slot { name: Some(n.to_string()), width: *w }).collect();
+        let st = inputs.iter().map(|(n, w)| Slot { name: Some(n.to_string()), width: *w, k: None }).collect();
         Self {
             s: vec![],
             st,
             debug,
             checks: vec![],
+            labels: vec![],
             sections: vec![],
             base: 0,
             marks: vec![],
@@ -451,11 +519,12 @@ impl G {
         s.extend_from_slice(d);
     }
     fn push(&mut self, width: usize) {
-        self.st.push(Slot { name: None, width });
+        self.st.push(Slot { name: None, width, k: None });
     }
     fn data(&mut self, d: &[u8]) {
         Self::raw_data(&mut self.s, d);
         self.push(d.len());
+        self.st.last_mut().unwrap().k = Some(d.to_vec());
     }
     fn num(&mut self, n: i64) {
         Self::raw_num(&mut self.s, n);
@@ -485,6 +554,7 @@ impl G {
     }
     fn pick(&mut self, n: &str) {
         let (d, w) = (self.depth(n), self.st[self.st.len() - 1 - self.depth(n)].width);
+        let k = self.st[self.st.len() - 1 - d].k.clone();
         match d {
             0 => self.op(OpDup, 0, Some(w)),
             1 => self.op(OpOver, 0, Some(w)),
@@ -493,6 +563,7 @@ impl G {
                 self.op(OpPick, 1, Some(w));
             }
         }
+        self.st.last_mut().unwrap().k = k;
     }
     fn take(&mut self, n: &str) {
         let d = self.depth(n);
@@ -507,7 +578,7 @@ impl G {
                 self.s.push(OpRoll);
             }
         }
-        self.st.push(Slot { name: None, width: slot.width });
+        self.st.push(Slot { name: None, width: slot.width, k: slot.k });
     }
     fn drop_slot(&mut self, n: &str) {
         self.take(n);
@@ -549,13 +620,217 @@ impl G {
         self.read(off, w);
         self.s.push(OpTuck);
         let n = self.st.len();
-        self.st.insert(n - 2, Slot { name: None, width: w });
+        self.st.insert(n - 2, Slot { name: None, width: w, k: None });
         self.site(w, off, false);
         self.f(OpFieldMul);
         self.data(&[e4(1), vec![0; w - 4]].concat());
         self.check("inverse witness");
     }
+
+    fn uniq(&mut self, base: &str) -> String {
+        let mut i = 0;
+        loop {
+            let n = format!("{base}#{i}");
+            if !self.has(&n) {
+                return n;
+            }
+            i += 1;
+        }
+    }
+    fn name_at(&mut self, depth: usize, n: &str) {
+        let len = self.st.len();
+        self.st[len - 1 - depth].name = Some(n.to_string());
+    }
+    /// Push element i (width w) of the named vector slot of total width tw.
+    fn elem(&mut self, n: &str, i: usize, w: usize) {
+        let d = self.depth(n);
+        let slot = self.st[self.st.len() - 1 - d].clone();
+        if let Some(k) = &slot.k {
+            if w <= 8 {
+                let e = k[i * w..(i + 1) * w].to_vec();
+                self.data(&e);
+                return;
+            }
+        }
+        self.pick(n);
+        if slot.width != w {
+            self.substr(i * w, (i + 1) * w);
+        }
+    }
+    fn widen_to(&mut self, w: usize) {
+        if self.top().width < w {
+            self.data(&vec![0; w]);
+            self.f(OpFieldAdd);
+        }
+    }
+    /// OpFieldDot: stack [a (n*m elements), b (n elements)] -> m elements.
+    fn dot(&mut self, n: usize, m: usize) {
+        let len = self.st.len();
+        let (wa, wb) = (self.st[len - 2].width / (n * m), self.st[len - 1].width / n);
+        let we = wa.max(wb);
+        if !abl().dot {
+            self.num(n as i64);
+            self.num(m as i64);
+            self.op(OpFieldDot, 4, Some(we * m));
+            return;
+        }
+        let (ka, kb) = (self.st[len - 2].k.clone(), self.st[len - 1].k.clone());
+        let (na, nb) = (self.uniq("DA"), self.uniq("DB"));
+        self.name_at(1, &na);
+        self.name_at(0, &nb);
+        for r in 0..m {
+            let mut have = false;
+            for i in 0..n {
+                let ea = ka.as_ref().map(|k| k[(r * n + i) * wa..(r * n + i + 1) * wa].to_vec());
+                let eb = kb.as_ref().map(|k| k[i * wb..(i + 1) * wb].to_vec());
+                let z = |e: &Option<Vec<u8>>| e.as_ref().is_some_and(|e| is_zero_el(e));
+                let one = |e: &Option<Vec<u8>>| e.as_ref().is_some_and(|e| is_one_el(e));
+                let mone = |e: &Option<Vec<u8>>| e.as_ref().is_some_and(|e| is_mone_el(e));
+                if z(&ea) || z(&eb) {
+                    continue;
+                }
+                let neg = mone(&ea) || mone(&eb);
+                if !have && neg {
+                    self.data(&vec![0; we]);
+                }
+                if one(&ea) || mone(&ea) {
+                    self.elem(&nb, i, wb);
+                } else if one(&eb) || mone(&eb) {
+                    self.elem(&na, r * n + i, wa);
+                } else {
+                    self.elem(&na, r * n + i, wa);
+                    self.elem(&nb, i, wb);
+                    self.f(OpFieldMul);
+                }
+                if neg {
+                    self.f(OpFieldSub);
+                } else if have {
+                    self.f(OpFieldAdd);
+                }
+                have = true;
+            }
+            if !have {
+                self.data(&vec![0; we]);
+            }
+            self.widen_to(we);
+            if r > 0 {
+                self.cat();
+            }
+        }
+        self.drop_slot(&na);
+        self.drop_slot(&nb);
+    }
+    /// OpGather with the index vector kept in a named slot (picked) when the opcode is available.
+    fn gather_named(&mut self, idx_slot: &str, idx: &[u16], width: usize) {
+        if !abl().gather {
+            self.pick(idx_slot);
+            self.num(width as i64);
+            self.op(OpGather, 3, Some(width * idx.len()));
+            return;
+        }
+        self.gather(idx, width);
+    }
+    /// OpGather on the top slot.
+    fn gather(&mut self, idx: &[u16], width: usize) {
+        if !abl().gather {
+            self.data(&idx.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>());
+            self.num(width as i64);
+            self.op(OpGather, 3, Some(width * idx.len()));
+            return;
+        }
+        let total = self.top().width;
+        let ns = self.uniq("GS");
+        self.name(&ns);
+        let mut i = 0;
+        let mut parts = 0;
+        while i < idx.len() {
+            let mut j = i + 1;
+            if idx[i] == u16::MAX {
+                while j < idx.len() && idx[j] == u16::MAX {
+                    j += 1;
+                }
+                self.data(&vec![0; width * (j - i)]);
+            } else {
+                while j < idx.len() && idx[j] != u16::MAX && idx[j] as usize == idx[j - 1] as usize + 1 {
+                    j += 1;
+                }
+                let (from, to) = (idx[i] as usize * width, (idx[j - 1] as usize + 1) * width);
+                self.pick(&ns);
+                if from > 0 || to < total {
+                    self.substr(from, to);
+                }
+            }
+            if parts > 0 {
+                self.cat();
+            }
+            parts += 1;
+            i = j;
+        }
+        self.drop_slot(&ns);
+    }
+    /// OpFieldBitProduct: stack [init (m elements), bases (n*m elements)] -> m elements.
+    fn bit_product(&mut self, sel: Sel, lo: u32, n: usize, m: usize) {
+        let len = self.st.len();
+        let (wi, wb) = (self.st[len - 2].width / m, self.st[len - 1].width / (n * m));
+        let we = wi.max(wb);
+        if !abl().bit_product {
+            match sel {
+                Sel::Const(q) => self.num(q as i64),
+                Sel::Name(q) => self.pick(q),
+            }
+            self.num(lo as i64);
+            self.num(n as i64);
+            self.num(m as i64);
+            self.op(OpFieldBitProduct, 6, Some(we * m));
+            return;
+        }
+        let (ni, nb) = (self.uniq("PI"), self.uniq("PB"));
+        self.name_at(1, &ni);
+        self.name_at(0, &nb);
+        for r in 0..m {
+            self.elem(&ni, r, wi);
+            self.widen_to(we);
+            let acc = self.uniq("PACC");
+            self.name(&acc);
+            for i in 0..n {
+                match sel {
+                    Sel::Const(q) => {
+                        if (q >> (lo as usize + i)) & 1 == 1 {
+                            self.take(&acc);
+                            self.elem(&nb, r * n + i, wb);
+                            self.f(OpFieldMul);
+                            self.name(&acc);
+                        }
+                    }
+                    Sel::Name(q) => {
+                        self.bit(q, lo + i as u32);
+                        let (accn, nbn) = (acc.clone(), nb.clone());
+                        self.iff(|g| {
+                            g.take(&accn);
+                            g.elem(&nbn, r * n + i, wb);
+                            g.f(OpFieldMul);
+                            g.name(&accn);
+                        });
+                    }
+                }
+            }
+            self.take(&acc);
+            if r > 0 {
+                self.cat();
+            }
+        }
+        self.drop_slot(&ni);
+        self.drop_slot(&nb);
+    }
+    fn inv_native(&mut self) {
+        let w = self.top().width;
+        self.op(OpFieldInv, 1, Some(w));
+    }
     fn powers(&mut self, n: usize) {
+        if abl().dot {
+            self.powers_from(n, None);
+            return;
+        }
         let w = self.top().width;
         self.name("powers_x");
         self.data(&[e4(1), vec![0; w - 4]].concat());
@@ -586,8 +861,118 @@ impl G {
         self.drop_slot("powers_x");
         self.take("powers_v");
     }
-    fn batch_inv(&mut self, n: usize) {
+    /// x on top -> [s, s x, ..., s x^(n-1)] by chained OpFieldMul (s = 1 when None).
+    fn powers_from(&mut self, n: usize, start: Option<Vec<u8>>) {
+        let w = self.top().width;
+        let (nx, nv, nc) = (self.uniq("PX"), self.uniq("PV"), self.uniq("PC"));
+        self.name(&nx);
+        match &start {
+            Some(st) => self.data(st),
+            None => self.data(&[e4(1), vec![0; w - 4]].concat()),
+        }
+        self.widen_to(w);
+        self.name(&nc);
+        self.pick(&nc);
+        self.name(&nv);
+        for i in 1..n {
+            if i == 1 && start.is_none() {
+                self.drop_slot(&nc);
+                self.pick(&nx);
+            } else {
+                self.take(&nc);
+                self.pick(&nx);
+                self.f(OpFieldMul);
+            }
+            self.name(&nc);
+            self.take(&nv);
+            self.pick(&nc);
+            self.cat();
+            self.name(&nv);
+        }
+        self.drop_slot(&nc);
+        self.drop_slot(&nx);
+        self.take(&nv);
+    }
+    fn bp_mul(&mut self, m: usize, w: usize) {
+        self.num(1);
+        self.num(0);
+        self.num(1);
+        self.num(m as i64);
+        self.op(OpFieldBitProduct, 6, Some(w * m));
+    }
+    fn batch_inv_tree(&mut self, n: usize) {
         let w = self.top().width / n;
+        let one = [e4(1), vec![0; w - 4]].concat();
+        let id = self.s.len();
+        let mut levels: Vec<(usize, usize)> = vec![];
+        let mut cur = n;
+        while cur > 1 {
+            let l = levels.len();
+            let p = cur + cur % 2;
+            if p != cur {
+                self.data(&one);
+                self.cat();
+            }
+            let h = p / 2;
+            let (x, a, b) = (format!("BI{id}x{l}"), format!("BI{id}a{l}"), format!("BI{id}b{l}"));
+            self.name(&x);
+            self.pick(&x);
+            self.substr(0, w * h);
+            self.name(&a);
+            self.take(&x);
+            self.substr(w * h, w * p);
+            self.name(&b);
+            self.pick(&a);
+            self.pick(&b);
+            self.bp_mul(h, w);
+            levels.push((cur, p));
+            cur = h;
+        }
+        if ops3_inv() == 1 {
+            self.inv();
+        } else {
+            self.op(OpFieldInv, 1, Some(w));
+        }
+        for l in (0..levels.len()).rev() {
+            let (nl, p) = levels[l];
+            let h = p / 2;
+            let r = format!("BI{id}r{l}");
+            self.name(&r);
+            self.pick(&r);
+            self.take(&format!("BI{id}b{l}"));
+            self.bp_mul(h, w);
+            self.take(&r);
+            self.take(&format!("BI{id}a{l}"));
+            self.bp_mul(h, w);
+            self.cat();
+            if p != nl {
+                self.substr(0, w * nl);
+            }
+        }
+    }
+    fn batch_inv(&mut self, n: usize) {
+        if ops3() && ops3_inv() != 2 {
+            self.batch_inv_tree(n);
+            return;
+        }
+        let w = self.top().width / n;
+        if abl().batch_inv || ops3() {
+            let nv = self.uniq("BV");
+            self.name(&nv);
+            for i in 0..n {
+                self.elem(&nv, i, w);
+                if (abl().native_inv && !ops3()) || self.wregion.is_none() {
+                    self.inv_native();
+                } else {
+                    self.inv();
+                }
+                if i > 0 {
+                    self.cat();
+                }
+            }
+            self.drop_slot(&nv);
+            return;
+        }
         let off = self.witness_slot(w).expect("OpFieldBatchInv needs an inverse witness region");
         self.read(off, w);
         self.num(n as i64);
@@ -597,20 +982,39 @@ impl G {
     fn cat(&mut self) {
         let n = self.st.len();
         let w = self.st[n - 1].width + self.st[n - 2].width;
+        let k = match (&self.st[n - 2].k, &self.st[n - 1].k) {
+            (Some(a), Some(b)) => Some([a.clone(), b.clone()].concat()),
+            _ => None,
+        };
         self.op(OpCat, 2, Some(w));
+        self.st.last_mut().unwrap().k = k;
     }
     fn blake(&mut self) {
         self.op(OpBlake2s, 1, Some(32));
     }
     fn substr(&mut self, from: usize, to: usize) {
+        let k = self.top().k.as_ref().map(|k| k[from..to].to_vec());
         self.num(from as i64);
         self.num(to as i64);
         self.op(OpSubstr, 3, Some(to - from));
+        self.st.last_mut().unwrap().k = k;
     }
     fn read(&mut self, at: usize, len: usize) {
         self.num((self.base + at) as i64);
         self.num((self.base + at + len) as i64);
         self.op(OpTxPayloadSubstr, 2, Some(len));
+    }
+    fn read_abs(&mut self, at: usize, len: usize) {
+        let base = std::mem::take(&mut self.base);
+        self.read(at, len);
+        self.base = base;
+    }
+    /// Drop every named slot `keep` rejects, from the top down.
+    fn drop_except(&mut self, keep: impl Fn(&str) -> bool) {
+        let names: Vec<String> = self.st.iter().rev().map(|s| s.name.clone().expect("unnamed leftover")).collect();
+        for n in names.iter().filter(|n| !keep(n)) {
+            self.drop_slot(n);
+        }
     }
     fn read_dyn(&mut self, len: usize) {
         self.op(OpDup, 0, Some(0));
@@ -638,8 +1042,13 @@ impl G {
             self.fail_branch(label.to_string());
             self.s.push(OpEndIf);
         } else {
+            self.label(label);
             self.op(OpEqualVerify, 2, None);
         }
+    }
+    /// Name the check whose opcode comes next.
+    fn label(&mut self, label: &str) {
+        self.labels.push((self.s.len(), label.to_string()));
     }
     fn check_num(&mut self, label: &str) {
         if self.debug {
@@ -648,6 +1057,7 @@ impl G {
             self.fail_branch(label.to_string());
             self.s.push(OpEndIf);
         } else {
+            self.label(label);
             self.op(OpNumEqualVerify, 2, None);
         }
     }
@@ -662,7 +1072,13 @@ impl G {
         self.op(OpIf, 1, None);
         let before = self.st.clone();
         body(self);
-        assert_eq!(self.st, before, "branch must be stack-neutral");
+        let shape = |st: &[Slot]| st.iter().map(|s| (s.name.clone(), s.width)).collect::<Vec<_>>();
+        assert_eq!(shape(&self.st), shape(&before), "branch must be stack-neutral");
+        for (s, b) in self.st.iter_mut().zip(&before) {
+            if s.k != b.k {
+                s.k = None;
+            }
+        }
         self.s.push(OpEndIf);
     }
     fn bit(&mut self, n: &str, i: u32) {
@@ -704,6 +1120,9 @@ pub struct Built {
     pub redeem: Vec<u8>,
     pub payload: Vec<u8>,
     pub checks: Vec<String>,
+    /// Pushes between the statement push and the redeem script (Merkle sibling lengths).
+    pub sig: Vec<u8>,
+    pub labels: Vec<(usize, String)>,
 }
 
 pub struct Parts {
@@ -723,8 +1142,24 @@ pub struct Parts {
     pub setup_witness: usize,
 }
 
+/// One-transaction service: a proof-independent verifier (statement and target read from the payload,
+/// transcript digest compared from the stack, Merkle sibling lengths from the signature script).
+#[derive(Clone, Copy, Default)]
+pub struct Svc {
+    pub target: [u8; 32],
+    /// Keep transcript values on the stack instead of re-reading a hashed copy of them from the payload.
+    pub trim: bool,
+    /// The script is only the verifier (slot logic sits in another input).
+    pub companion: bool,
+    /// Build from scrambled proof data (script-independence test): native checks are skipped.
+    pub scramble: bool,
+    /// The 71-byte statement of the current upstream branch instead of the 43-byte one.
+    pub long_statement: bool,
+}
+
 #[derive(Clone, Default)]
 pub struct Opts {
+    pub svc: Option<Svc>,
     pub debug: bool,
     pub vector: bool,
     pub onetx: Vec<usize>,
@@ -756,8 +1191,13 @@ fn build_inner(pf: &Proof, opts: &Opts, reserve: Option<usize>) -> Parts {
     set_field(field_of(pf));
     let fw = fw();
     let v2 = opts.v2 || std::env::var("STWO_V2").is_ok_and(|v| v == "1");
-    USE_REDUCE_OP.with(|c| c.set(v2));
-    let v3 = opts.v3 || std::env::var("STWO_V3").is_ok_and(|v| v == "1");
+    let ops3 = std::env::var("STWO_OPS3").is_ok_and(|v| v == "1");
+    OPS3.with(|c| c.set(ops3));
+    let ab = abl_from_env();
+    ABL.with(|c| c.set(ab));
+    USE_REDUCE_OP.with(|c| c.set(v2 && !ab.reduce && !ops3));
+    let v3 = (opts.v3 || std::env::var("STWO_V3").is_ok_and(|v| v == "1")) && !ab.ir_scalar;
+    let v2s = v2 && !ab.gather && !ab.dot;
     let n_queries = pf.c("n_queries") as usize;
     let log_n = pf.c("log_eval_size");
     let log_blowup = pf.c("log_blowup");
@@ -775,6 +1215,12 @@ fn build_inner(pf: &Proof, opts: &Opts, reserve: Option<usize>) -> Parts {
     let queries: Vec<usize> = (0..n_queries).map(|k| (0..log_n as usize).map(|b| (query_bits[b][k] as usize) << b).sum()).collect();
 
     let mut pl = Payload::default();
+    let svc = opts.svc;
+    let native = !svc.is_some_and(|s| s.scramble);
+    if let Some(s) = &svc {
+        pl.put(&hv(&pf.j["statement"]["output_digest"]));
+        pl.put(&s.target);
+    }
 
     let salt_bytes = hv(pf.p("channel_salt"));
     let salt = pl.put(&salt_bytes);
@@ -847,7 +1293,7 @@ fn build_inner(pf: &Proof, opts: &Opts, reserve: Option<usize>) -> Parts {
     }
     logup_terms.push(qinv(qsub(qadd(qadd(m(GATE_RELATION_ID), qmul(m(U_VAR_IDX), alpha)), alpha_u), z)));
     let logup_total = claimed.iter().chain(&logup_terms).fold(ZERO, |acc, x| qadd(acc, *x));
-    assert_eq!(logup_total, ZERO, "native LogUp sum");
+    assert!(!native || logup_total == ZERO, "native LogUp sum");
 
     let ir = arr(&pf.j["composition_ir"]).clone();
 
@@ -952,7 +1398,7 @@ fn build_inner(pf: &Proof, opts: &Opts, reserve: Option<usize>) -> Parts {
             let den = qsub(qmul(g.d, m(qx)), qadd(qmul(g.e, m(qy)), g.f));
             fri_input = qadd(fri_input, qmul(num, qinv(den)));
         }
-        assert_eq!(fri_input, fri_input_expected[k], "native DEEP quotient, query {k}");
+        assert!(!native || fri_input == fri_input_expected[k], "native DEEP quotient, query {k}");
 
         let mut cur = fri_input;
         let mut shift = 0u32;
@@ -984,7 +1430,7 @@ fn build_inner(pf: &Proof, opts: &Opts, reserve: Option<usize>) -> Parts {
 
             let witness: Vec<Q> = arr(&pf.p("fri_witness")[l][k]).iter().map(qv).collect();
             let pos = (q >> shift) & ((1 << step) - 1);
-            assert_eq!(witness[pos], cur, "native FRI coset check, query {k} layer {l}");
+            assert!(!native || witness[pos] == cur, "native FRI coset check, query {k} layer {l}");
             ql.fri_witness.push(rel(pl.put(&witness.iter().flat_map(|q| eq_(*q)).collect::<Vec<_>>())));
             ql.fri_path.push(rel(pl.put(&arr(&pf.p("fri_auth_paths")[l][k]).iter().flat_map(hv).collect::<Vec<_>>())));
 
@@ -1002,7 +1448,7 @@ fn build_inner(pf: &Proof, opts: &Opts, reserve: Option<usize>) -> Parts {
             cur = values[0];
             shift += step;
         }
-        assert_eq!(cur, last_layer, "native FRI last layer, query {k}");
+        assert!(!native || cur == last_layer, "native FRI last layer, query {k}");
 
         let size = pl.b.len() - start;
         match &layout {
@@ -1057,20 +1503,37 @@ fn build_inner(pf: &Proof, opts: &Opts, reserve: Option<usize>) -> Parts {
     let (c_trace, c_fri) = (32, 128);
     let digest = Blake2s256::digest(&ctx).to_vec();
 
-    let batches: Vec<Range<usize>> = (0..n_queries).step_by(WIDTH).map(|s| s..(s + WIDTH).min(n_queries)).collect();
+    let batches: Vec<Range<usize>> = (0..n_queries).step_by(width()).map(|s| s..(s + width()).min(n_queries)).collect();
     let accepted = accepted_redeem(&root_bytes, &output);
     let join = join_redeem(&spk_bytes(&pay_to_script_hash_script(&accepted)), 1 + batches.len());
     let successor_spk = spk_bytes(&pay_to_script_hash_script(&join));
 
     let mut g = G::new(debug, &[]);
+    if let Some(s) = &svc {
+        if !s.companion {
+            g.push(0);
+            g.name("stmt");
+        }
+        if !ab.merkle && !ops3 {
+            for i in (0..4 + steps.len()).rev() {
+                g.push(0);
+                g.name(&format!("SL{i}"));
+            }
+        }
+    }
     g.wregion = Some((w_setup, reserve.map_or(usize::MAX, |r| w_setup + r)));
     define_secure_tower(&mut g);
     g.data(&root_bytes);
     g.name("root");
-    g.data(&output);
-    g.name("output");
-    g.data(&digest);
-    g.name("T");
+    if svc.is_some() {
+        g.read_abs(0, 32);
+        g.name("output");
+    } else {
+        g.data(&output);
+        g.name("output");
+        g.data(&digest);
+        g.name("T");
+    }
     let mut n_draws = 0u32;
 
     g.data(&[0; 32]);
@@ -1207,7 +1670,19 @@ fn build_inner(pf: &Proof, opts: &Opts, reserve: Option<usize>) -> Parts {
         g.check("circuit hash");
     }
     mix(&mut g, &mut n_draws);
-    if sc {
+    if svc.is_some() {
+        assert!(sc);
+        g.pick("output");
+        let halves: Vec<u16> = (0..8u16)
+            .flat_map(|w| {
+                let mut l = vec![u16::MAX; 2 * deg()];
+                l[0] = 2 * w;
+                l[2] = 2 * w + 1;
+                l
+            })
+            .collect();
+        g.gather(&halves, 2);
+    } else if sc {
         let limbs: Vec<u8> = output
             .chunks(4)
             .flat_map(|w| {
@@ -1291,9 +1766,7 @@ fn build_inner(pf: &Proof, opts: &Opts, reserve: Option<usize>) -> Parts {
         g.take("dens");
         g.batch_inv(9);
         g.data(&e4(1).repeat(9));
-        g.num(9);
-        g.num(1);
-        g.op(OpFieldDot, 4, Some(fw));
+        g.dot(9, 1);
         g.take("sum");
         g.f(OpFieldAdd);
         g.name("sum");
@@ -1457,22 +1930,24 @@ fn build_inner(pf: &Proof, opts: &Opts, reserve: Option<usize>) -> Parts {
         g.f(OpFieldMul);
         g.f(OpFieldSub);
         g.name(&format!("f{gi}"));
-        if !v2 {
+        if !v2s {
             g.data(&eq_(ZERO));
             g.name(&format!("a{gi}"));
             g.data(&eq_(ZERO));
             g.name(&format!("mv{gi}"));
         }
     }
-    if v2 {
+    if v2s {
         let n_resp = responses.len();
         let d = deg();
         g.pick("oqc");
-        g.powers(n_resp);
-        g.data(&eq_(p0()));
-        g.num(1);
-        g.num(n_resp as i64);
-        g.op(OpFieldDot, 4, Some(fw * n_resp));
+        if abl().dot {
+            g.powers_from(n_resp, Some(eq_(p0())));
+        } else {
+            g.powers(n_resp);
+            g.data(&eq_(p0()));
+            g.dot(1, n_resp);
+        }
         g.name("PW");
         g.read(oods_block, oods_len);
         g.name("OB");
@@ -1487,38 +1962,27 @@ fn build_inner(pf: &Proof, opts: &Opts, reserve: Option<usize>) -> Parts {
                 .collect();
             let n = members.len();
             g.pick("OB");
-            let idx: Vec<u8> =
-                (0..d).flat_map(|l| members.iter().map(move |(_, k)| (d * k + l) as u16)).flat_map(|x| x.to_le_bytes()).collect();
-            g.data(&idx);
-            g.num(4);
-            g.op(OpGather, 3, Some(4 * d * n));
+            let idx: Vec<u16> = (0..d).flat_map(|l| members.iter().map(move |(_, k)| (d * k + l) as u16)).collect();
+            g.gather(&idx, 4);
             g.pick("PW");
-            g.data(&members.iter().flat_map(|(i, _)| (*i as u16).to_le_bytes()).collect::<Vec<u8>>());
-            g.num(fw as i64);
-            g.op(OpGather, 3, Some(fw * n));
-            g.num(n as i64);
-            g.num(d as i64);
-            g.op(OpFieldDot, 4, Some(d * fw));
+            g.gather(&members.iter().map(|(i, _)| *i as u16).collect::<Vec<u16>>(), fw);
+            g.dot(n, d);
             g.name("R");
             g.pick("R");
             g.pick("BASIS");
-            g.num(d as i64);
-            g.num(1);
-            g.op(OpFieldDot, 4, Some(fw));
+            g.dot(d, 1);
             g.name(&format!("mv{gi}"));
             g.take("R");
             g.substr(half() * fw, d * fw);
             g.pick("BASIS");
             g.substr(half() * fw, d * fw);
-            g.num((d - half()) as i64);
-            g.num(1);
-            g.op(OpFieldDot, 4, Some(fw));
+            g.dot(d - half(), 1);
             g.name(&format!("a{gi}"));
         }
         g.drop_slot("OB");
         g.drop_slot("BASIS");
     }
-    if !v2 {
+    if !v2s {
         g.data(&eq_(p0()));
         g.name("p");
         for (i, r) in responses.iter().enumerate() {
@@ -1571,6 +2035,15 @@ fn build_inner(pf: &Proof, opts: &Opts, reserve: Option<usize>) -> Parts {
     }
 
     g.section("DEEP coefficients per sample point");
+    let trim = svc.is_some_and(|s| s.trim);
+    if trim {
+        g.drop_except(|n| {
+            matches!(n, "PW" | "root" | "pos" | "stmt")
+                || n.starts_with("SL")
+                || (n.starts_with("fa") && (ops3 || n.ends_with("_0")))
+                || GROUP_FIELDS.iter().any(|f| n.strip_prefix(f).is_some_and(|x| x.parse::<usize>().is_ok()))
+        });
+    } else {
     g.pick("root");
     g.read(trace_root, 96);
     g.cat();
@@ -1593,9 +2066,15 @@ fn build_inner(pf: &Proof, opts: &Opts, reserve: Option<usize>) -> Parts {
     g.take("pos");
     g.cat();
     g.blake();
-    g.take("T");
-    g.check("context digest");
-    if v2 {
+    if svc.is_some() {
+        g.name("T");
+    } else {
+        g.take("T");
+        g.check("context digest");
+    }
+    if svc.is_some() {
+        g.drop_except(|n| matches!(n, "PW" | "T" | "stmt") || n.starts_with("SL"));
+    } else if v2s {
         let names: Vec<String> = g.st.iter().filter_map(|s| s.name.clone()).filter(|n| n != "PW").collect();
         for n in names {
             g.drop_slot(&n);
@@ -1603,15 +2082,18 @@ fn build_inner(pf: &Proof, opts: &Opts, reserve: Option<usize>) -> Parts {
     } else {
         drop_all(&mut g);
     }
+    }
     let setup_witness = g.wregion.unwrap().0 - w_setup;
     g.wregion = None;
     let g_setup_body = g.clone();
-    if v2 {
+    if svc.is_some() {
+        g.drop_except(|_| false);
+    } else if v2s {
         g.drop_slot("PW");
     }
     successor(&mut g, &successor_spk);
     g.section("context digest and successor");
-    let mut setup = Built { redeem: g.s, payload: pl.b[..q_base].to_vec(), checks: g.checks };
+    let mut setup = Built { redeem: g.s, payload: pl.b[..q_base].to_vec(), labels: g.labels, checks: g.checks, sig: vec![] };
     if reserve.is_some() {
         measure::fill_witness(&setup.redeem, &mut setup.payload, &g.wit);
     }
@@ -1923,7 +2405,7 @@ fn build_inner(pf: &Proof, opts: &Opts, reserve: Option<usize>) -> Parts {
             }
             drop_all(&mut g);
             successor(&mut g, &successor_spk);
-            Built { redeem: g.s, payload, checks: g.checks }
+            Built { redeem: g.s, payload, labels: g.labels, checks: g.checks, sig: vec![] }
         })
         .collect();
 
@@ -1958,6 +2440,8 @@ fn build_inner(pf: &Proof, opts: &Opts, reserve: Option<usize>) -> Parts {
                 alpha_index: &alphas.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
                 receipt_spk: opts.onetx_receipt.then(|| spk_bytes(&pay_to_script_hash_script(&accepted))),
                 v2,
+                svc,
+                abs: (trace_root, fri_roots[0], last_layer_off),
             });
             onetx_marks.push(marks);
             onetx.push((k, built));
@@ -1980,7 +2464,7 @@ fn build_inner(pf: &Proof, opts: &Opts, reserve: Option<usize>) -> Parts {
         g.num(1);
         g.mark("end");
         onetx_marks.push(g.marks.clone());
-        let mut built = Built { redeem: g.s, payload, checks: g.checks };
+        let mut built = Built { redeem: g.s, payload, labels: g.labels, checks: g.checks, sig: vec![] };
         measure::fill_witness(&built.redeem, &mut built.payload, &g.wit);
         onetx.push((k, built));
     }
@@ -2045,6 +2529,42 @@ struct VecCtx<'a> {
     alpha_index: &'a [String],
     receipt_spk: Option<Vec<u8>>,
     v2: bool,
+    svc: Option<Svc>,
+    /// Setup payload offsets of the trace roots, the FRI roots and the last layer.
+    abs: (usize, usize, usize),
+}
+
+impl VecCtx<'_> {
+    fn trim(&self) -> bool {
+        self.svc.is_some_and(|s| s.trim)
+    }
+    fn trace_root(&self, g: &mut G, t: usize) {
+        if self.trim() { g.read_abs(self.abs.0 + 32 * (t - 1), 32) } else { g.read(self.c_trace + 32 * (t - 1), 32) }
+    }
+    fn fri_root(&self, g: &mut G, l: usize) {
+        if self.trim() { g.read_abs(self.abs.1 + 32 * l, 32) } else { g.read(self.c_fri + 32 * l, 32) }
+    }
+    fn last(&self, g: &mut G) {
+        if self.trim() { g.read_abs(self.abs.2, fw()) } else { g.read(self.c_last, fw()) }
+    }
+    fn position(&self, g: &mut G, j: usize) {
+        if self.trim() {
+            g.pick("pos");
+            g.substr(4 * j, 4 * j + 4);
+        } else {
+            g.read(self.c_pos + 4 * j, 4);
+        }
+    }
+    fn positions(&self, g: &mut G) {
+        if !self.trim() {
+            g.read(self.c_pos, 4 * self.k);
+            return;
+        }
+        g.pick("pos");
+        if self.k < self.queries.len() {
+            g.substr(0, 4 * self.k);
+        }
+    }
 }
 
 fn cpow(p: Pt, mut e: usize) -> Pt {
@@ -2178,12 +2698,30 @@ fn vector_onetx(v: &VecCtx) -> (Built, Vec<(String, usize)>) {
     let rec = |j: usize, off: usize, len: usize| &v.pl[v.q_base + j * v.stride + off..v.q_base + j * v.stride + off + len];
 
     let mut payload = v.pl[..v.q_base].to_vec();
-    payload.extend_from_slice(v.ctx);
+    if !v.trim() {
+        payload.extend_from_slice(v.ctx);
+    }
+    let mut sibs: Vec<Vec<u8>> = vec![];
     let rel = |payload: &Vec<u8>| payload.len() - v.q_base;
+    let ops3 = ops3();
     let wsec = rel(&payload);
-    payload.extend(vec![0u8; k * (fw + 4)]);
+    let n_tw_all: usize = v.steps.iter().map(|s| (1usize << s) - 1).sum();
+    let ab = abl();
+    let wq = match (ab.batch_inv, ab.native_inv) {
+        (false, _) => fw + 4,
+        (true, true) => 0,
+        (true, false) => v.n_groups * fw + n_tw_all * 4,
+    };
+    let wq = match (ops3, ops3_inv()) {
+        (false, _) => wq,
+        (true, 0) => 0,
+        (true, 1) => fw + 4,
+        (true, _) => v.n_groups * fw + n_tw_all * 4,
+    };
+    payload.extend(vec![0u8; k * wq]);
     let mut leaf_sec = [0usize; 4];
     let mut tree_sib = vec![];
+    let mut path_sec = [0usize; 4];
     for t in 0..4 {
         let len = 4 * v.n_cols[t];
         leaf_sec[t] = rel(&payload);
@@ -2194,12 +2732,31 @@ fn vector_onetx(v: &VecCtx) -> (Built, Vec<(String, usize)>) {
             let path: Vec<Vec<u8>> = rec(j, v.ql.path[t], 32 * log_n as usize).chunks(32).map(|c| c.to_vec()).collect();
             openings.push((v.queries[j] as u64, vec![leaf], path));
         }
+        if abl().merkle {
+            tree_sib.push((rel(&payload), 32 * log_n as usize));
+            for o in &openings {
+                payload.extend(o.2.concat());
+            }
+            continue;
+        }
+        if ops3 {
+            path_sec[t] = rel(&payload);
+            for j in 0..k {
+                payload.extend_from_slice(rec(j, v.ql.path[t], 32 * log_n as usize));
+            }
+            tree_sib.push((0, 0));
+            continue;
+        }
         let sib = multi_siblings(&openings, 0, log_n);
         tree_sib.push((rel(&payload), sib.len()));
-        payload.extend_from_slice(&sib);
+        match v.svc {
+            Some(_) => sibs.push(sib),
+            None => payload.extend_from_slice(&sib),
+        }
     }
     let mut coset_sec = vec![];
     let mut fri_tree = vec![];
+    let mut fri_path_sec = vec![];
     let mut shift = 0u32;
     for (l, &step) in v.steps.iter().enumerate() {
         let n = 1usize << step;
@@ -2207,19 +2764,42 @@ fn vector_onetx(v: &VecCtx) -> (Built, Vec<(String, usize)>) {
         let (leaf_len, log_m, depth) = if packed { (4 * fw, step - 2, log_n - shift - 2) } else { (fw, step, log_n - shift) };
         coset_sec.push(rel(&payload));
         let mut openings = vec![];
+        let plen = 32 * (log_n - shift - step) as usize;
         for j in 0..k {
             let coset = rec(j, v.ql.fri_witness[l], fw * n).to_vec();
             payload.extend_from_slice(&coset);
-            let plen = 32 * (log_n - shift - step) as usize;
             let path: Vec<Vec<u8>> = rec(j, v.ql.fri_path[l], plen).chunks(32).map(|c| c.to_vec()).collect();
             let leaves: Vec<Vec<u8>> = coset.chunks(leaf_len).map(|c| c.to_vec()).collect();
             openings.push(((v.queries[j] >> (shift + step)) as u64, leaves, path));
         }
+        if abl().merkle {
+            fri_tree.push((rel(&payload), 32 * (log_n - shift - step) as usize, depth, shift + step, log_m, leaf_len));
+            for o in &openings {
+                payload.extend(o.2.concat());
+            }
+            shift += step;
+            continue;
+        }
+        if ops3 {
+            fri_path_sec.push(rel(&payload));
+            for j in 0..k {
+                payload.extend_from_slice(rec(j, v.ql.fri_path[l], plen));
+            }
+            fri_tree.push((0, 0, depth, shift + step, log_m, leaf_len));
+            shift += step;
+            continue;
+        }
         let sib = multi_siblings(&openings, log_m, depth);
         fri_tree.push((rel(&payload), sib.len(), depth, shift + step, log_m, leaf_len));
-        payload.extend_from_slice(&sib);
+        match v.svc {
+            Some(_) => sibs.push(sib),
+            None => payload.extend_from_slice(&sib),
+        }
         shift += step;
     }
+    let sib_start = payload.len();
+    payload.extend(sibs.concat());
+    let trim = v.trim();
 
     let mut parts: Vec<(usize, usize, usize, usize, Vec<u8>)> = vec![];
     for gi in 0..v.n_groups {
@@ -2247,43 +2827,105 @@ fn vector_onetx(v: &VecCtx) -> (Built, Vec<(String, usize)>) {
 
     let mut g = v.g_setup.clone();
     g.base = v.q_base;
-    g.wregion = Some((wsec, wsec + k * (fw + 4)));
+    g.wregion = Some((wsec, wsec + k * wq));
     g.mark("setup");
     define_secure_tower(&mut g);
-    g.data(v.digest);
-    g.name("T");
-    g.read(0, v.ctx.len());
-    g.blake();
-    g.take("T");
-    g.check("context digest");
-    g.read(0, 32);
-    g.name("root");
+    if !trim {
+        if v.svc.is_none() {
+            g.data(v.digest);
+            g.name("T");
+        }
+        g.read(0, v.ctx.len());
+        g.blake();
+        g.take("T");
+        g.check("context digest");
+        g.read(0, 32);
+        g.name("root");
+    }
     if k > 0 {
         g.push_tower_descriptors();
     }
-    if !g.st.iter().any(|s| s.name.as_deref() == Some("PW")) {
+    if !ab.dot && !g.st.iter().any(|s| s.name.as_deref() == Some("PW")) {
         g.read(v.c_oqc, fw);
-        g.powers(n_resp);
-        g.data(&eq_(p0()));
-        g.num(1);
-        g.num(n_resp as i64);
-        g.op(OpFieldDot, 4, Some(fw * n_resp));
+        if abl().dot {
+            g.powers_from(n_resp, Some(eq_(p0())));
+        } else {
+            g.powers(n_resp);
+            g.data(&eq_(p0()));
+            g.dot(1, n_resp);
+        }
         g.name("PW");
     }
     let grp = 5 * fw;
-    for (gi, t, _, span, idx) in &parts {
+    for (gi, t, _, span, idx) in parts.iter().filter(|_| !ab.dot) {
         g.pick("PW");
-        g.data(idx);
-        g.num(fw as i64);
-        g.op(OpGather, 3, Some(fw * span));
-        g.read(v.c_groups + grp * gi, fw);
-        g.num(1);
-        g.num(*span as i64);
-        g.op(OpFieldDot, 4, Some(fw * span));
+        let idx16: Vec<u16> = idx.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        g.gather(&idx16, fw);
+        if trim {
+            g.pick(&format!("d{gi}"));
+        } else {
+            g.read(v.c_groups + grp * gi, fw);
+        }
+        g.dot(1, *span);
         g.name(&format!("W{gi}_{t}"));
     }
-    g.drop_slot("PW");
+    if !ab.dot {
+        g.drop_slot("PW");
+    }
+    let pw = |e: usize| format!("oqc^{e}");
+    let mut gsamp: Vec<Vec<(usize, usize, usize)>> = vec![vec![]; v.n_groups];
+    for (i, r) in v.responses.iter().enumerate() {
+        gsamp[r.group].push((i, r.trace, v.leaf_pos[r.trace][r.col]));
+    }
+    if ab.dot && k > 0 {
+        let mut exps = std::collections::BTreeSet::new();
+        for s in &gsamp {
+            exps.insert(s[0].0);
+            exps.extend(s.windows(2).map(|w| w[1].0 - w[0].0));
+        }
+        exps.remove(&0);
+        g.read(v.c_oqc, fw);
+        g.name(&pw(1));
+        let top_bit = exps.last().unwrap().ilog2();
+        for b in 1..=top_bit {
+            g.pick(&pw(1 << (b - 1)));
+            g.op(OpDup, 0, Some(fw));
+            g.f(OpFieldMul);
+            g.name(&pw(1 << b));
+        }
+        for &e in exps.iter().filter(|e| !e.is_power_of_two()) {
+            let mut bits = (0..=top_bit).map(|b| 1usize << b).filter(|b| e & b != 0);
+            g.pick(&pw(bits.next().unwrap()));
+            for b in bits {
+                g.pick(&pw(b));
+                g.f(OpFieldMul);
+            }
+            g.name(&pw(e));
+        }
+        for b in 0..=top_bit {
+            if !exps.contains(&(1 << b)) {
+                g.drop_slot(&pw(1 << b));
+            }
+        }
+        g.data(&eq_(p0()));
+        g.name("p0");
+        for gi in 0..v.n_groups {
+            for (jj, f) in GROUP_FIELDS.iter().enumerate() {
+                g.read(v.c_groups + 5 * fw * gi + fw * jj, fw);
+                g.name(&format!("{f}{gi}"));
+            }
+        }
+    }
     for gi in 0..v.n_groups {
+        if trim {
+            for (n, f) in ["d", "e", "f"].iter().enumerate() {
+                g.take(&format!("{f}{gi}"));
+                if gi + n > 0 {
+                    g.cat();
+                }
+            }
+            continue;
+        }
         g.read(v.c_groups + grp * gi, 3 * fw);
         if gi > 0 {
             g.cat();
@@ -2292,25 +2934,98 @@ fn vector_onetx(v: &VecCtx) -> (Built, Vec<(String, usize)>) {
     g.name("DEF");
     for field in [3 * fw, 4 * fw] {
         for gi in 0..v.n_groups {
-            g.read(v.c_groups + grp * gi + field, fw);
+            if trim {
+                g.take(&format!("{}{gi}", if field == 3 * fw { "a" } else { "b" }));
+            } else {
+                g.read(v.c_groups + grp * gi + field, fw);
+            }
             if gi > 0 || field == 4 * fw {
                 g.cat();
             }
         }
     }
     g.name("AB");
-    for l in 0..v.steps.len() {
-        let name = format!("fa{l}_0");
-        let i = v.alpha_index.iter().position(|n| *n == name).unwrap();
-        g.read(v.c_alpha + fw * i, fw);
-        g.name(&name);
+    let n_layers_all = v.steps.len();
+    let s_all = v.steps[0];
+    if ops3 {
+        assert!(v.v2 && v.steps.iter().all(|&s| s == s_all), "STWO_OPS3 needs STWO_V2=1 and equal FRI steps");
+        for f in 0..s_all {
+            for l in 0..n_layers_all {
+                let name = format!("fa{l}_{f}");
+                let i = v.alpha_index.iter().position(|n| *n == name).unwrap();
+                if trim {
+                    g.take(&name);
+                } else {
+                    g.read(v.c_alpha + fw * i, fw);
+                }
+                if l > 0 {
+                    g.cat();
+                }
+            }
+            let h = 1usize << (s_all - 1 - f);
+            let idx: Vec<u8> = (0..n_layers_all).flat_map(|l| std::iter::repeat_n(l as u16, h)).flat_map(|x| x.to_le_bytes()).collect();
+            g.data(&idx);
+            g.num(fw as i64);
+            g.op(OpGather, 3, Some(fw * n_layers_all * h));
+            g.name(&format!("AL{f}"));
+        }
+    } else {
+        for l in (0..v.steps.len()).filter(|_| !trim) {
+            let name = format!("fa{l}_0");
+            let i = v.alpha_index.iter().position(|n| *n == name).unwrap();
+            g.read(v.c_alpha + fw * i, fw);
+            g.name(&name);
+        }
+    }
+    let n_tw: usize = v.steps.iter().map(|s| (1usize << s) - 1).sum();
+    let fold_linear = ab.fold && !ab.fold_scalar && k > 0;
+    if ab.fold && ab.fold_scalar && k > 0 {
+        for (l, &step) in v.steps.iter().enumerate() {
+            for f in 1..step {
+                g.pick(&format!("fa{l}_{}", f - 1));
+                g.op(OpDup, 0, Some(fw));
+                g.f(OpFieldMul);
+                g.name(&format!("fa{l}_{f}"));
+            }
+        }
+    }
+    if fold_linear {
+        let mut idx: Vec<u16> = vec![];
+        let mut at = 0u16;
+        for (l, &step) in v.steps.iter().enumerate() {
+            g.pick(&format!("fa{l}_0"));
+            for _ in 1..step {
+                g.op(OpDup, 0, Some(fw));
+                g.op(OpDup, 0, Some(fw));
+                g.f(OpFieldMul);
+            }
+            for _ in 1..step {
+                g.cat();
+            }
+            if l > 0 {
+                g.cat();
+            }
+            for r in 0..step {
+                idx.extend(std::iter::repeat_n(at + r as u16, (1usize << step) >> (r + 1)));
+            }
+            at += step as u16;
+        }
+        g.gather(&idx, fw);
+        g.name("FA");
+        let (rows, fidx, _) = fold_free_tables(v.steps, n_tw);
+        if !ab.gather {
+            g.data(&rows.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<u8>>());
+            g.name("FRIDX");
+            g.data(&fidx.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<u8>>());
+            g.name("FFIDX");
+        }
     }
     g.mark("query prologue");
 
-    let n_tw: usize = v.steps.iter().map(|s| (1usize << s) - 1).sum();
-    let cache = !v.v2 && v.steps.iter().all(|&s| s == 1);
-    let layer_plan: Vec<LayerPlan> = if v.v2 { fri_layer_plan(v.steps, log_n) } else { vec![] };
-    if v.v2 && k > 0 {
+    let lp = v.v2 && !ab.bit_product;
+    let cache = !lp && v.steps.iter().all(|&s| s == 1);
+    let layer_plan: Vec<LayerPlan> = if lp { fri_layer_plan(v.steps, log_n) } else { vec![] };
+    if lp && k > 0 {
         g.data(&(1..log_n).flat_map(|i| ept(gen_pt(i))).collect::<Vec<u8>>());
         g.name("PBASES");
         for (l, (init, bases, _, n, _, mat)) in layer_plan.iter().enumerate() {
@@ -2335,17 +3050,13 @@ fn vector_onetx(v: &VecCtx) -> (Built, Vec<(String, usize)>) {
         }
     };
     for j in 0..k {
-        g.read(v.c_pos + 4 * j, 4);
+        v.position(&mut g, j);
         g.name("q");
         g.tower(TowerKind::Points);
-        if v.v2 {
+        if lp {
             g.data(&ept(gen_pt(log_n + 1)));
             g.pick("PBASES");
-            g.pick("q");
-            g.num(1);
-            g.num(log_n as i64 - 1);
-            g.num(1);
-            g.op(OpFieldBitProduct, 6, Some(8));
+            g.bit_product(Sel::Name("q"), 1, log_n as usize - 1, 1);
             g.name("P");
         } else {
             g.data(&ept(gen_pt(log_n + 1)));
@@ -2365,77 +3076,135 @@ fn vector_onetx(v: &VecCtx) -> (Built, Vec<(String, usize)>) {
         g.mark("query point");
 
         g.tower(TowerKind::Secure);
-        g.pick("P");
-        g.substr(0, 4);
-        g.data(&e4(0));
-        g.pick("P");
-        g.substr(4, 8);
-        g.f(OpFieldSub);
-        g.cat();
-        g.data(&e4(P - 1));
-        g.cat();
-        g.name("v3");
-        g.pick("DEF");
-        g.take("v3");
-        g.num(3);
-        g.num(v.n_groups as i64);
-        g.op(OpFieldDot, 4, Some(fw * v.n_groups));
-        g.batch_inv(v.n_groups);
-        g.name("R");
-        for gi in 0..v.n_groups {
-            let mine: Vec<_> = parts.iter().filter(|p| p.0 == gi).collect();
-            for (n, (_, t, lo, span, _)) in mine.iter().enumerate() {
-                g.pick(&format!("W{gi}_{t}"));
-                g.read(leaf_sec[*t] + j * 4 * v.n_cols[*t] + 4 * lo, 4 * span);
-                g.num(*span as i64);
-                g.num(1);
-                g.op(OpFieldDot, 4, Some(fw));
-                if n > 0 {
+        if ab.dot {
+            g.pick("P");
+            g.substr(0, 4);
+            g.name("qx");
+            g.pick("P");
+            g.substr(4, 8);
+            g.name("qy");
+            for (gi, samples) in gsamp.iter().enumerate() {
+                let rd = |g: &mut G, t: usize, pos: usize| g.read(leaf_sec[t] + j * 4 * v.n_cols[t] + 4 * pos, 4);
+                let &(mut e, t0, p0_) = samples.last().unwrap();
+                rd(&mut g, t0, p0_);
+                for &(next, t, pos) in samples.iter().rev().skip(1) {
+                    g.pick(&pw(e - next));
+                    g.f(OpFieldMul);
+                    rd(&mut g, t, pos);
+                    g.f(OpFieldAdd);
+                    e = next;
+                }
+                if e != 0 {
+                    g.pick(&pw(e));
+                    g.f(OpFieldMul);
+                }
+                g.pick("p0");
+                g.f(OpFieldMul);
+                g.name("Sg");
+                g.pick(&format!("a{gi}"));
+                g.pick("qy");
+                g.f(OpFieldMul);
+                g.pick(&format!("b{gi}"));
+                g.f(OpFieldAdd);
+                g.pick(&format!("d{gi}"));
+                g.take("Sg");
+                g.f(OpFieldMul);
+                g.f(OpFieldSub);
+                g.name(&format!("N{gi}"));
+                g.pick(&format!("d{gi}"));
+                g.pick("qx");
+                g.f(OpFieldMul);
+                g.pick(&format!("e{gi}"));
+                g.pick("qy");
+                g.f(OpFieldMul);
+                g.pick(&format!("f{gi}"));
+                g.f(OpFieldAdd);
+                g.f(OpFieldSub);
+                g.widen();
+                if gi > 0 {
+                    g.take("DENS");
+                    g.swap();
+                    g.cat();
+                }
+                g.name("DENS");
+            }
+            g.drop_slot("qx");
+            g.drop_slot("qy");
+            g.take("DENS");
+            g.batch_inv(v.n_groups);
+            g.name("R");
+            for gi in 0..v.n_groups {
+                g.take(&format!("N{gi}"));
+                g.pick("R");
+                if v.n_groups > 1 {
+                    g.substr(fw * gi, fw * gi + fw);
+                }
+                g.f(OpFieldMul);
+                if gi > 0 {
                     g.f(OpFieldAdd);
                 }
             }
-            if gi > 0 {
-                g.cat();
+            g.name("cur");
+            g.drop_slot("R");
+        } else {
+            g.pick("P");
+            g.substr(0, 4);
+            g.data(&e4(0));
+            g.pick("P");
+            g.substr(4, 8);
+            g.f(OpFieldSub);
+            g.cat();
+            g.data(&e4(P - 1));
+            g.cat();
+            g.name("v3");
+            g.pick("DEF");
+            g.take("v3");
+            g.dot(3, v.n_groups);
+            g.batch_inv(v.n_groups);
+            g.name("R");
+            for gi in 0..v.n_groups {
+                let mine: Vec<_> = parts.iter().filter(|p| p.0 == gi).collect();
+                for (n, (_, t, lo, span, _)) in mine.iter().enumerate() {
+                    g.pick(&format!("W{gi}_{t}"));
+                    g.read(leaf_sec[*t] + j * 4 * v.n_cols[*t] + 4 * lo, 4 * span);
+                    g.dot(*span, 1);
+                    if n > 0 {
+                        g.f(OpFieldAdd);
+                    }
+                }
+                if gi > 0 {
+                    g.cat();
+                }
             }
+            g.name("S");
+            g.pick("AB");
+            g.take("S");
+            g.cat();
+            g.pick("R");
+            g.dot(v.n_groups, 3);
+            g.pick("P");
+            g.substr(4, 8);
+            g.data(&[e4(1), e4(P - 1)].concat());
+            g.cat();
+            g.dot(3, 1);
+            g.name("cur");
+            g.drop_slot("R");
         }
-        g.name("S");
-        g.pick("AB");
-        g.take("S");
-        g.cat();
-        g.pick("R");
-        g.num(v.n_groups as i64);
-        g.num(3);
-        g.op(OpFieldDot, 4, Some(3 * fw));
-        g.pick("P");
-        g.substr(4, 8);
-        g.data(&[e4(1), e4(P - 1)].concat());
-        g.cat();
-        g.num(3);
-        g.num(1);
-        g.op(OpFieldDot, 4, Some(fw));
-        g.name("cur");
-        g.drop_slot("R");
         g.mark("DEEP quotient");
 
         g.tower(TowerKind::Points);
-        if v.v2 {
+        if lp {
             g.drop_slot("P");
             for (l, (_, _, lo, n, m, mat)) in layer_plan.iter().enumerate() {
                 g.pick(&format!("LI{l}"));
                 if *n > 0 {
                     g.pick(&format!("LB{l}"));
-                    g.pick("q");
-                    g.num(*lo as i64);
-                    g.num(*n as i64);
-                    g.num(*m as i64);
-                    g.op(OpFieldBitProduct, 6, Some(8 * m));
+                    g.bit_product(Sel::Name("q"), *lo, *n, *m);
                 }
                 g.pick(&format!("LM{l}"));
                 g.swap();
                 let rows = mat.len() / (4 * 2 * m);
-                g.num(2 * *m as i64);
-                g.num(rows as i64);
-                g.op(OpFieldDot, 4, Some(4 * rows));
+                g.dot(2 * *m, rows);
                 if l > 0 {
                     g.cat();
                 }
@@ -2500,9 +3269,141 @@ fn vector_onetx(v: &VecCtx) -> (Built, Vec<(String, usize)>) {
         g.mark("FRI points + batch-inverted twiddles");
 
         g.tower(TowerKind::Secure);
+        if fold_linear {
+            emit_folds_linear(&mut g, v, j, &coset_sec, n_tw);
+            g.drop_slot("q");
+            g.mark("FRI folds");
+            continue;
+        }
+        if ops3 {
+            // All FRI layers fold together, one round at a time: D = e - o (Dot), alpha * twiddle
+            // (BitProduct), D * that (BitProduct), e + o + D * alpha * twiddle (Gather, Dot).
+            let (s, nl) = (s_all as usize, n_layers_all);
+            let n = 1usize << s;
+            for l in 0..nl {
+                g.read(coset_sec[l] + j * fw * n, fw * n);
+                if l > 0 {
+                    g.cat();
+                }
+            }
+            g.name("VA");
+            for f in 0..s {
+                let h = 1usize << (s - 1 - f);
+                let hh = nl * h;
+                g.pick("VA");
+                g.data(&[e4(1), e4(P - 1)].concat());
+                g.num(2);
+                g.num(hh as i64);
+                g.op(OpFieldDot, 4, Some(fw * hh));
+                g.name("FD");
+                let toff = n - (n >> f);
+                let tidx: Vec<u8> =
+                    (0..nl).flat_map(|l| (0..h).map(move |i| (l * (n - 1) + toff + i) as u16)).flat_map(|x| x.to_le_bytes()).collect();
+                g.pick(&format!("AL{f}"));
+                g.pick("TWI");
+                g.data(&tidx);
+                g.num(4);
+                g.op(OpGather, 3, Some(4 * hh));
+                g.bp_mul(hh, fw);
+                g.take("FD");
+                g.bp_mul(hh, fw);
+                g.take("VA");
+                g.swap();
+                g.cat();
+                let idx3: Vec<u8> =
+                    (0..hh).flat_map(|i| [2 * i, 2 * i + 1, 2 * hh + i]).flat_map(|x| (x as u16).to_le_bytes()).collect();
+                g.data(&idx3);
+                g.num(fw as i64);
+                g.op(OpGather, 3, Some(fw * 3 * hh));
+                g.data(&e4(1).repeat(3));
+                g.num(3);
+                g.num(hh as i64);
+                g.op(OpFieldDot, 4, Some(fw * hh));
+                g.name("VA");
+            }
+            g.take("cur");
+            g.take("VA");
+            g.cat();
+            g.name("LHS");
+            let mut shift = 0u32;
+            for l in 0..nl {
+                g.pick("q");
+                if shift > 0 {
+                    g.num(1i64 << shift);
+                    g.op(OpDiv, 2, Some(0));
+                }
+                g.num(n as i64);
+                g.op(OpMod, 2, Some(0));
+                g.num(fw as i64);
+                g.op(OpMul, 2, Some(0));
+                g.num((g.base + coset_sec[l] + j * fw * n) as i64);
+                g.op(OpAdd, 2, Some(0));
+                g.read_dyn(fw);
+                if l > 0 {
+                    g.cat();
+                }
+                shift += s as u32;
+            }
+            v.last(&mut g);
+            g.cat();
+            g.take("LHS");
+            g.check("FRI coset values and last layer");
+            g.drop_slot("TWI");
+            g.mark("FRI folds");
+            for t in 0..4 {
+                g.num(0);
+                g.read(leaf_sec[t] + j * 4 * v.n_cols[t], 4 * v.n_cols[t]);
+                g.blake();
+                g.pick("q");
+                merkle_path(&mut g, path_sec[t] + j * 32 * log_n as usize, log_n);
+                match t {
+                    0 => g.pick("root"),
+                    _ => v.trace_root(&mut g, t),
+                }
+                g.check(&format!("trace tree {t} root"));
+            }
+            let mut shift = 0u32;
+            for (l, &step) in v.steps.iter().enumerate() {
+                let n = 1usize << step;
+                let packed = step > 1 && log_n - shift >= 2;
+                let leaves = if packed { n / 4 } else { n };
+                g.num(0);
+                for c in 0..leaves {
+                    g.read(coset_sec[l] + j * fw * n + fw * (n / leaves) * c, fw * (n / leaves));
+                    g.blake();
+                }
+                let mut width = leaves;
+                while width > 1 {
+                    for pair in 0..width / 2 {
+                        g.roll(width - 1 - pair);
+                        g.roll(width - 1 - pair);
+                        g.cat();
+                        g.blake();
+                    }
+                    width /= 2;
+                }
+                g.pick("q");
+                g.num(1i64 << (shift + step));
+                g.op(OpDiv, 2, Some(0));
+                let depth = log_n - shift - step;
+                merkle_path(&mut g, fri_path_sec[l] + j * 32 * depth as usize, depth);
+                v.fri_root(&mut g, l);
+                g.check(&format!("FRI layer {l} root"));
+                shift += step;
+            }
+            g.drop_slot("q");
+            g.mark("Merkle paths (per query)");
+            continue;
+        }
         let (mut shift, mut off) = (0u32, 0usize);
         for (l, &step) in v.steps.iter().enumerate() {
             let n = 1usize << step;
+            if ab.fold {
+                emit_fold_scalar(&mut g, l, step, coset_sec[l] + j * fw * n, off, shift);
+                off += n - 1;
+                shift += step;
+                continue;
+            }
             g.read(coset_sec[l] + j * fw * n, fw * n);
             g.pick("TWI");
             if !(off == 0 && n - 1 == n_tw) {
@@ -2526,7 +3427,7 @@ fn vector_onetx(v: &VecCtx) -> (Built, Vec<(String, usize)>) {
             off += n - 1;
             shift += step;
         }
-        g.read(v.c_last, fw);
+        v.last(&mut g);
         g.take("cur");
         g.check("FRI last layer");
         g.drop_slot("TWI");
@@ -2534,14 +3435,85 @@ fn vector_onetx(v: &VecCtx) -> (Built, Vec<(String, usize)>) {
         g.mark("FRI folds");
     }
 
-    if k > 0 {
+    if k > 0 && ab.merkle {
+        for j in 0..k {
+            v.position(&mut g, j);
+            g.name("mq");
+            for t in 0..4 {
+                g.num(0);
+                g.read(leaf_sec[t] + j * 4 * v.n_cols[t], 4 * v.n_cols[t]);
+                g.blake();
+                g.pick("mq");
+                merkle_path(&mut g, tree_sib[t].0 + j * tree_sib[t].1, log_n);
+                match t {
+                    0 => g.pick("root"),
+                    _ => v.trace_root(&mut g, t),
+                }
+                g.check(&format!("trace tree {t} root"));
+            }
+            let mut shift = 0u32;
+            for (l, &(path_off, plen, _, _, _, leaf_len)) in fri_tree.iter().enumerate() {
+                let step = v.steps[l];
+                let n = 1usize << step;
+                let leaves = n * fw / leaf_len;
+                g.num(0);
+                for c in 0..leaves {
+                    g.read(coset_sec[l] + j * fw * n + leaf_len * c, leaf_len);
+                    g.blake();
+                }
+                let mut width = leaves;
+                while width > 1 {
+                    for pair in 0..width / 2 {
+                        g.roll(width - 1 - pair);
+                        g.roll(width - 1 - pair);
+                        g.cat();
+                        g.blake();
+                    }
+                    width /= 2;
+                }
+                g.pick("mq");
+                g.num(1i64 << (shift + step));
+                g.op(OpDiv, 2, Some(0));
+                merkle_path(&mut g, path_off + j * plen, plen as u32 / 32);
+                v.fri_root(&mut g, l);
+                g.check(&format!("FRI layer {l} root"));
+                shift += step;
+            }
+            g.drop_slot("mq");
+        }
+    }
+    let mut sig = vec![];
+    let dynamic = v.svc.is_some() && !sibs.is_empty();
+    if dynamic {
+        for sib in sibs.iter().rev() {
+            G::raw_num(&mut sig, sib.len() as i64);
+        }
+        g.drop_except(|n| matches!(n, "root" | "pos" | "stmt") || n.starts_with("SL"));
+        g.num(sib_start as i64);
+        g.op(OpToAltStack, 1, None);
+    }
+    // Sibling section i: starts where the previous one ended, its length is a signature script push.
+    let siblings = |g: &mut G, i: usize, at: (usize, usize)| {
+        if !dynamic {
+            g.read(at.0, at.1);
+            return;
+        }
+        g.op(OpFromAltStack, 0, Some(0));
+        g.op(OpDup, 0, Some(0));
+        g.take(&format!("SL{i}"));
+        g.op(OpAdd, 2, Some(0));
+        g.op(OpDup, 0, Some(0));
+        g.op(OpToAltStack, 1, None);
+        g.op(OpTxPayloadSubstr, 2, Some(at.1));
+    };
+    if k > 0 && !ab.merkle && !ops3 {
         for t in 0..4 {
             g.read(leaf_sec[t], k * 4 * v.n_cols[t]);
-            g.read(v.c_pos, 4 * k);
-            g.read(tree_sib[t].0, tree_sib[t].1);
+            v.positions(&mut g);
+            siblings(&mut g, t, tree_sib[t]);
             match t {
                 0 => g.pick("root"),
-                _ => g.read(v.c_trace + 32 * (t - 1), 32),
+                _ => v.trace_root(&mut g, t),
             }
             g.num(log_n as i64);
             g.num(0);
@@ -2552,9 +3524,9 @@ fn vector_onetx(v: &VecCtx) -> (Built, Vec<(String, usize)>) {
         for (l, &(sib_off, sib_len, depth, shift_param, log_m, _)) in fri_tree.iter().enumerate() {
             let n = 1usize << v.steps[l];
             g.read(coset_sec[l], k * fw * n);
-            g.read(v.c_pos, 4 * k);
-            g.read(sib_off, sib_len);
-            g.read(v.c_fri + 32 * l, 32);
+            v.positions(&mut g);
+            siblings(&mut g, 4 + l, (sib_off, sib_len));
+            v.fri_root(&mut g, l);
             g.num(depth as i64);
             g.num(shift_param as i64);
             g.num(log_m as i64);
@@ -2564,17 +3536,205 @@ fn vector_onetx(v: &VecCtx) -> (Built, Vec<(String, usize)>) {
     }
     g.mark("Merkle multi-proofs (all queries)");
     g.base = 0;
-    drop_all(&mut g);
+    if dynamic {
+        g.op(OpFromAltStack, 0, Some(0));
+        g.op(OpTxPayloadLen, 0, Some(0));
+        g.check_num("payload ends with the last sibling");
+    }
+    if let Some(s) = &v.svc {
+        g.drop_except(|n| n == "stmt");
+        g.mark("covenant logic start");
+        if s.companion {
+            g.num(1);
+        } else {
+            slot_checks(&mut g, s.long_statement);
+        }
+    } else {
+        drop_all(&mut g);
+    }
     match &v.receipt_spk {
         Some(spk) => successor(&mut g, spk),
+        None if v.svc.is_some() => {}
         None => g.num(1),
     }
     g.mark("end");
     let _ = pf;
     let marks = g.marks.clone();
-    assert_eq!(g.wregion.unwrap().0, wsec + k * (fw + 4), "per-query inverse witnesses");
+    assert_eq!(g.wregion.unwrap().0, wsec + k * wq, "per-query inverse witnesses");
     measure::fill_witness(&g.s, &mut payload, &g.wit);
-    (Built { redeem: g.s, payload, checks: g.checks }, marks)
+    (Built { redeem: g.s, payload, labels: g.labels, checks: g.checks, sig }, marks)
+}
+
+/// One FRI layer fold of query j without OpFieldFold: coset check by dynamic substring, then
+/// pairwise folds e + o + alpha^(2^r) (e - o) t with scalar field opcodes.
+fn emit_fold_scalar(g: &mut G, l: usize, step: u32, coset_at: usize, tw_off: usize, shift: u32) {
+    let fw = fw();
+    let n = 1usize << step;
+    g.pick("q");
+    if shift > 0 {
+        g.num(1i64 << shift);
+        g.op(OpDiv, 2, Some(0));
+    }
+    g.num(1i64 << step);
+    g.op(OpMod, 2, Some(0));
+    g.num(fw as i64);
+    g.op(OpMul, 2, Some(0));
+    g.num((g.base + coset_at) as i64);
+    g.op(OpAdd, 2, Some(0));
+    g.read_dyn(fw);
+    g.take("cur");
+    g.check("FRI coset value");
+    for i in 0..n {
+        g.read(coset_at + fw * i, fw);
+        g.name(&format!("fv0_{i}"));
+    }
+    let (mut len, mut off) = (n, tw_off);
+    for r in 0..step as usize {
+        for jj in 0..len / 2 {
+            let (e, o) = (format!("fv{r}_{}", 2 * jj), format!("fv{r}_{}", 2 * jj + 1));
+            g.pick(&e);
+            g.pick(&o);
+            g.f(OpFieldAdd);
+            g.take(&e);
+            g.take(&o);
+            g.f(OpFieldSub);
+            g.pick("TWI");
+            g.substr(4 * (off + jj), 4 * (off + jj + 1));
+            g.f(OpFieldMul);
+            g.pick(&format!("fa{l}_{r}"));
+            g.f(OpFieldMul);
+            g.f(OpFieldAdd);
+            g.name(&format!("fv{}_{jj}", r + 1));
+        }
+        off += len / 2;
+        len /= 2;
+    }
+    g.take(&format!("fv{step}_0"));
+    g.name("cur");
+}
+
+/// Gather indices of the fold-free FRI path: rows [1, c_t] over C || 1, the factors of every coset
+/// value over F+ || F- || 1 (rounds beyond a layer's step use 1), and each layer's first value index.
+fn fold_free_tables(steps: &[u32], n_tw: usize) -> (Vec<u16>, Vec<u16>, Vec<usize>) {
+    let smax = *steps.iter().max().unwrap() as usize;
+    let rows: Vec<u16> = (0..n_tw as u16).flat_map(|t| [n_tw as u16, t]).collect();
+    let mut fidx: Vec<u16> = vec![];
+    let (mut toff, mut voff) = (0usize, 0usize);
+    let mut vbase = vec![];
+    for &step in steps {
+        let n = 1usize << step;
+        for i in 0..n {
+            let mut roff = toff;
+            for r in 0..smax {
+                if r < step as usize {
+                    let t = roff + (i >> (r + 1));
+                    fidx.push((t + if (i >> r) & 1 == 1 { n_tw } else { 0 }) as u16);
+                    roff += n >> (r + 1);
+                } else {
+                    fidx.push((2 * n_tw) as u16);
+                }
+            }
+        }
+        vbase.push(voff);
+        toff += n - 1;
+        voff += n;
+    }
+    (rows, fidx, vbase)
+}
+
+/// All FRI folds of query j without OpFieldFold (linear weights): fold = sum_i v_i W_i with
+/// W_i = prod_r (1 +- alpha^(2^r) t_(r, i >> (r+1))). Consumes TWI and cur, checks the last layer.
+fn emit_folds_linear(g: &mut G, v: &VecCtx, j: usize, coset_sec: &[usize], n_tw: usize) {
+    let fw = fw();
+    let one = eq_(ONE);
+    let smax = *v.steps.iter().max().unwrap() as usize;
+    let (rows, fidx, vbase) = fold_free_tables(v.steps, n_tw);
+    g.take("TWI");
+    g.pick("FA");
+    g.bit_product(Sel::Const(1), 0, 1, n_tw);
+    g.data(&one);
+    g.cat();
+    let voff = vbase.last().unwrap() + (1usize << v.steps.last().unwrap());
+    g.gather_named("FRIDX", &rows, fw);
+    g.name("FROWS");
+    for sign in [1u32, P - 1] {
+        g.pick("FROWS");
+        g.data(&[e4(1), e4(sign)].concat());
+        g.dot(2, n_tw);
+    }
+    g.cat();
+    g.drop_slot("FROWS");
+    g.data(&one);
+    g.cat();
+    for (l, &step) in v.steps.iter().enumerate() {
+        let n = 1usize << step;
+        g.read(coset_sec[l] + j * fw * n, fw * n);
+        if l > 0 {
+            g.cat();
+        }
+    }
+    g.name("VALS");
+    g.swap();
+    g.gather_named("FFIDX", &fidx, fw);
+    g.pick("VALS");
+    g.swap();
+    g.bit_product(Sel::Const((1u64 << smax) - 1), 0, smax, voff);
+    g.name("VW");
+    let mut l = 0;
+    let mut nres = 0;
+    while l < v.steps.len() {
+        let step = v.steps[l];
+        let run = v.steps[l..].iter().take_while(|&&s| s == step).count();
+        let n = 1usize << step;
+        g.pick("VW");
+        g.substr(fw * vbase[l], fw * (vbase[l] + n * run));
+        g.data(&e4(1).repeat(n));
+        g.dot(n, run);
+        if nres > 0 {
+            g.cat();
+        }
+        nres += run;
+        l += run;
+    }
+    g.name("RES");
+    g.drop_slot("VW");
+    let mut shift = 0u32;
+    for (l, &step) in v.steps.iter().enumerate() {
+        g.pick("VALS");
+        g.pick("q");
+        if shift > 0 {
+            g.num(1i64 << shift);
+            g.op(OpDiv, 2, Some(0));
+        }
+        g.num(1i64 << step);
+        g.op(OpMod, 2, Some(0));
+        g.num(fw as i64);
+        g.op(OpMul, 2, Some(0));
+        if vbase[l] > 0 {
+            g.num((fw * vbase[l]) as i64);
+            g.op(OpAdd, 2, Some(0));
+        }
+        g.op(OpDup, 0, Some(0));
+        g.num(fw as i64);
+        g.op(OpAdd, 2, Some(0));
+        g.op(OpSubstr, 3, Some(fw));
+        if l == 0 {
+            g.take("cur");
+        } else {
+            g.pick("RES");
+            g.substr(fw * (l - 1), fw * l);
+        }
+        g.check("FRI coset value");
+        shift += step;
+    }
+    g.drop_slot("VALS");
+    v.last(g);
+    g.take("RES");
+    let last = v.steps.len() - 1;
+    if last > 0 || nres > 1 {
+        g.substr(fw * last, fw * (last + 1));
+    }
+    g.check("FRI last layer");
 }
 
 fn emit_twiddle_denominators(g: &mut G, step: u32, circle: bool) {
@@ -3063,7 +4223,6 @@ fn emit_ir_vec(g: &mut G, ir: &[Value], oods_offset: &HashMap<(&str, usize), usi
             Src::Val(v) => vidx[v],
         }) as u16
     };
-    let idx_bytes = |v: &[u16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
 
     g.read(claimed_off, region_len);
     for n in NAMED {
@@ -3095,9 +4254,7 @@ fn emit_ir_vec(g: &mut G, ir: &[Value], oods_offset: &HashMap<(&str, usize), usi
             idx.push(at(&nodes[n].2, &cidx, &vidx));
         }
         g.pick("IRV");
-        g.data(&idx_bytes(&idx));
-        g.num(fw as i64);
-        g.op(OpGather, 3, Some(fw * idx.len()));
+        g.gather(&idx, fw);
         g.name("IRW");
         let groups = [!adds.is_empty(), !subs.is_empty(), !muls.is_empty(), !invs.is_empty()].iter().filter(|x| **x).count();
         let mut left = groups + usize::from(!muls.is_empty());
@@ -3120,9 +4277,7 @@ fn emit_ir_vec(g: &mut G, ir: &[Value], oods_offset: &HashMap<(&str, usize), usi
                 get(g, off, off + 2 * fw * k, &mut left);
                 off += 2 * fw * k;
                 g.data(&[e4(1), e4(w)].concat());
-                g.num(2);
-                g.num(k as i64);
-                g.op(OpFieldDot, 4, Some(fw * k));
+                g.dot(2, k);
                 n_vec_ops += 1;
             }
         }
@@ -3131,11 +4286,7 @@ fn emit_ir_vec(g: &mut G, ir: &[Value], oods_offset: &HashMap<(&str, usize), usi
             get(g, off, off + fw * k, &mut left);
             get(g, off + fw * k, off + 2 * fw * k, &mut left);
             off += 2 * fw * k;
-            g.num(1);
-            g.num(0);
-            g.num(1);
-            g.num(k as i64);
-            g.op(OpFieldBitProduct, 6, Some(fw * k));
+            g.bit_product(Sel::Const(1), 0, 1, k);
             n_vec_ops += 1;
         }
         if !invs.is_empty() {
@@ -3156,9 +4307,7 @@ fn emit_ir_vec(g: &mut G, ir: &[Value], oods_offset: &HashMap<(&str, usize), usi
         for side in 0..2 {
             let idx: Vec<u16> = bulk_eqs.iter().map(|&e| at(if side == 0 { &eqs[e].0 } else { &eqs[e].1 }, &cidx, &vidx)).collect();
             g.pick("IRV");
-            g.data(&idx_bytes(&idx));
-            g.num(fw as i64);
-            g.op(OpGather, 3, Some(fw * idx.len()));
+            g.gather(&idx, fw);
         }
         g.check("composition gate equality");
     }
@@ -3217,7 +4366,7 @@ fn emit_ir_vec(g: &mut G, ir: &[Value], oods_offset: &HashMap<(&str, usize), usi
                     _ => break,
                 }
             }
-            if ys.len() >= 4 {
+            if ys.len() >= 4 && !abl().dot {
                 let last = *members.last().unwrap();
                 for &mbr in &members {
                     skip[mbr] = mbr != last;
@@ -3267,9 +4416,7 @@ fn emit_ir_vec(g: &mut G, ir: &[Value], oods_offset: &HashMap<(&str, usize), usi
         g.drop_slot("IRV");
     } else {
         g.take("IRV");
-        g.data(&idx_bytes(&t_list));
-        g.num(fw as i64);
-        g.op(OpGather, 3, Some(fw * t_list.len()));
+        g.gather(&t_list, fw);
         g.name("IRT");
     }
     let operand = |g: &mut G, s: &Src, uses: &mut HashMap<u64, usize>| match s {
@@ -3380,6 +4527,23 @@ fn pointwise_mul(g: &mut G) {
 
 thread_local! {
     static USE_REDUCE_OP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // Measurement copy: STWO_OPS3=1 keeps only OpFieldDot, OpGather and OpFieldBitProduct of the added
+    // opcodes; batch inverses, FRI folds and Merkle checks are built from them and #1195's opcodes.
+    static OPS3: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Inverses of the three-opcode script: 0 = OpFieldInv on each batch's product, 1 = one payload witness per batch
+/// (product tree, y * product = 1 by OpFieldMul), 2 = one payload witness per element (x * y = 1 by OpFieldMul).
+fn ops3_inv() -> u8 {
+    match std::env::var("STWO_OPS3_INV").as_deref() {
+        Ok("batch") => 1,
+        Ok("element") => 2,
+        _ => 0,
+    }
+}
+
+fn ops3() -> bool {
+    OPS3.with(|c| c.get())
 }
 
 fn reduce_words(g: &mut G, n: usize) {
@@ -3814,10 +4978,11 @@ fn stwo_cairo_proof_verifies_across_parallel_transactions() {
 
     let limits = MAINNET_PARAMS.block_mass_limits;
     println!(
-        "blowup 2^{}, {} queries, {} pow bits, {WIDTH} queries per transaction",
+        "blowup 2^{}, {} queries, {} pow bits, {} queries per transaction",
         pf.c("log_blowup"),
         pf.c("n_queries"),
-        pf.c("pow_bits")
+        pf.c("pow_bits"),
+        width()
     );
     for (name, m) in &report {
         println!("{name}: {} bytes, compute mass {}, transient mass {}, storage mass {}", m.bytes, m.compute, m.transient, m.storage);
@@ -3841,7 +5006,7 @@ fn stwo_cairo_proof_verifies_across_parallel_transactions() {
         println!("{name}: {} bytes", end - prev);
         prev = *end;
     }
-    println!("query script: {} bytes for {WIDTH} queries", b.queries[0].redeem.len());
+    println!("query script: {} bytes for {} queries", b.queries[0].redeem.len(), width());
     println!("join script: {} bytes, receipt script: {} bytes", b.join.len(), b.accepted.len());
 }
 
@@ -4237,7 +5402,7 @@ fn onetx_covenant() {
 
 fn onetx_covenant_with(pf: &Proof, v2: bool) {
     let n_queries = pf.c("n_queries") as usize;
-    let b = build_opts(pf, &Opts { debug: false, vector: true, onetx: vec![n_queries], onetx_receipt: true, v2, v3: true });
+    let b = build_opts(pf, &Opts { debug: false, vector: true, onetx: vec![n_queries], onetx_receipt: true, v2, v3: true, svc: None });
     let built = &b.onetx[0].1;
     let mut l = Ledger::default();
     let funding = l.fund(1, VALUE + FEE);
@@ -4615,4 +5780,962 @@ fn proof_of_work_check_matches_stwo_rule() {
         );
     }
     USE_REDUCE_OP.with(|c| c.set(false));
+}
+
+#[test]
+fn abl_profile() {
+    use measure::*;
+    let pf = load_proof();
+    let pk = env_list("PROFILE_K", "1")[0];
+    let b = build_opts(&pf, &Opts { debug: false, vector: vector_mode(), onetx: vec![pk], ..Default::default() });
+    let built = &b.onetx[0].1;
+    let marks = &b.onetx_marks[0];
+    let (tx, entry) = standalone(&built.redeem, &built.payload);
+    let (segs, by_op, _) = profile(&tx, &entry, &built.redeem, marks);
+    for (label, s) in &segs {
+        println!("ABLSEG {label:40} bytes={:>8} units={:>10} ops={:>7}", s.bytes, s.units, s.ops);
+    }
+    let mut rows = by_op;
+    rows.sort_by(|a, b| b.2.cmp(&a.2));
+    for (name, c, u, _) in rows.iter().take(25) {
+        println!("ABLOP {name:22} count={c:>7} units={u:>10}");
+    }
+}
+
+#[test]
+fn abl_split() {
+    use measure::*;
+    let pf = load_proof();
+    let b = build_opts(&pf, &Opts { debug: std::env::var("STWO_DEBUG").is_ok(), vector: false, onetx: vec![], ..Default::default() });
+    let limits = MAINNET_PARAMS.block_mass_limits;
+    for k in 0..b.n_parts() {
+        let part = b.part(k);
+        let (tx, entry) = standalone(&part.redeem, &part.payload);
+        let (run, _) = time_input(&tx, &entry, 0);
+        let (bytes, compute, transient) = masses(&tx, run.units);
+        let fits = compute <= limits.compute && transient <= limits.transient;
+        let why = match &run.ok {
+            Ok(()) => "Ok".to_string(),
+            Err(e) => explain(&part.checks, e),
+        };
+        println!(
+            "SPLIT part={k:>2} width={} redeem={:>7} payload={:>7} tx_bytes={bytes:>7} units={:>10} compute={compute:>8} transient={transient:>8} {} result={why}",
+            width(),
+            part.redeem.len(),
+            part.payload.len(),
+            run.units,
+            if fits { "FITS" } else { "OVER" }
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// One-transaction verification service: verify a proof, recreate the slot, issue one receipt.
+// ---------------------------------------------------------------------------------------------
+
+const RECEIPT_VALUE: u64 = 100_000_000;
+const APP_VALUE: u64 = 1_000_000_000;
+
+/// First push of a serving signature script: 0x2a | "ZKV1" | "cairo" | digest | 0x01, or the 71-byte form
+/// 0x46 | method id (32) | "cairo" | digest | 0x01.
+fn statement_head(long: bool) -> Vec<u8> {
+    if long { [&b2s(&[b"CairoOutput::verify(byte[5],byte[32])->bool"])[..], b"cairo"].concat() } else { b"ZKV1cairo".to_vec() }
+}
+
+fn statement_push(long: bool, digest: &[u8]) -> Vec<u8> {
+    let mut s = vec![];
+    G::raw_data(&mut s, &[&statement_head(long)[..], digest, &[1]].concat());
+    s
+}
+
+/// Receipt code after the 64-byte state push (digest | target). Stack: [statement, state].
+fn receipt_code(long: bool) -> (Vec<u8>, Vec<(usize, String)>) {
+    let mut g = G::new(false, &[("stmt", 0), ("state", 64)]);
+    g.pick("state");
+    g.substr(32, 64);
+    g.op(OpCovInputCount, 1, Some(0));
+    g.label("target co-spent");
+    g.op(OpVerify, 1, None);
+    g.take("state");
+    g.substr(0, 32);
+    g.data(&statement_head(long));
+    g.swap();
+    g.cat();
+    g.num(1);
+    g.cat();
+    g.check("statement");
+    g.op(OpTxInputIndex, 0, Some(0));
+    g.op(OpAuthOutputCount, 1, Some(0));
+    g.op(OpNot, 1, Some(0));
+    (g.s, g.labels)
+}
+
+fn receipt_redeem(long: bool, digest: &[u8], target: &[u8]) -> Vec<u8> {
+    let mut s = vec![];
+    G::raw_data(&mut s, &[digest, target].concat());
+    s.extend(receipt_code(long).0);
+    s
+}
+
+/// Slot logic. Stack: [statement]; S is the covenant id of the input that runs this script.
+fn slot_checks(g: &mut G, long: bool) {
+    assert_eq!(g.st.len(), 1);
+    let own = |g: &mut G| g.op(OpTxInputIndex, 0, Some(0));
+    let own_id = |g: &mut G| {
+        g.op(OpTxInputIndex, 0, Some(0));
+        g.op(OpInputCovenantId, 1, Some(32));
+    };
+    own_id(g);
+    g.op(OpCovOutputCount, 1, Some(0));
+    g.num(2);
+    g.check_num("exactly two service outputs");
+    own(g);
+    g.num(0);
+    g.op(OpAuthOutputIdx, 2, Some(0));
+    g.op(OpDup, 0, Some(0));
+    g.op(OpTxOutputSpk, 1, Some(37));
+    own(g);
+    g.op(OpTxInputSpk, 1, Some(37));
+    g.check("slot script");
+    g.op(OpTxOutputAmount, 1, Some(0));
+    own(g);
+    g.op(OpTxInputAmount, 1, Some(0));
+    g.check_num("slot value");
+    own(g);
+    g.num(1);
+    g.op(OpAuthOutputIdx, 2, Some(0));
+    g.op(OpTxOutputSpk, 1, Some(37));
+    g.data(&[0, 0, OpBlake2b, 32]);
+    g.data(&[64]);
+    g.read_abs(0, 64);
+    g.cat();
+    g.data(&receipt_code(long).0);
+    g.cat();
+    g.op(OpBlake2b, 1, Some(32));
+    g.cat();
+    g.data(&[OpEqual]);
+    g.cat();
+    g.check("receipt script");
+    g.read_abs(32, 32);
+    own_id(g);
+    g.op(OpEqual, 2, Some(0));
+    g.num(0);
+    g.check("target is not the service");
+    g.num(0);
+    g.op(OpEqual, 2, Some(0));
+}
+
+/// Slot script of the two-input layout: pins the verifier input's script, then the same slot logic.
+fn companion_slot(verifier: &[u8], long: bool) -> (Vec<u8>, Vec<(usize, String)>) {
+    let mut g = G::new(false, &[("stmt", 0)]);
+    g.num(1);
+    g.op(OpTxInputSpk, 1, Some(37));
+    g.data(&spk_bytes(&pay_to_script_hash_script(verifier)));
+    g.check("verifier script");
+    slot_checks(&mut g, long);
+    (g.s, g.labels)
+}
+
+/// Application actor: needs one input of the service whose statement names `digest`; keeps its script and value.
+fn app_redeem(service: Hash, digest: &[u8], long: bool, tag: u8) -> (Vec<u8>, Vec<(usize, String)>) {
+    let mut g = G::new(false, &[]);
+    let push = statement_push(long, digest);
+    let own = |g: &mut G| g.op(OpTxInputIndex, 0, Some(0));
+    g.data(&[tag]);
+    g.op(OpDrop, 1, None);
+    g.data(&service.as_bytes());
+    g.op(OpDup, 0, Some(32));
+    g.op(OpCovInputCount, 1, Some(0));
+    g.num(1);
+    g.check_num("one service input");
+    g.num(0);
+    g.op(OpCovInputIdx, 2, Some(0));
+    g.num(0);
+    g.num(push.len() as i64);
+    g.op(OpTxInputScriptSigSubstr, 3, Some(push.len()));
+    g.data(&push);
+    g.check("service statement");
+    own(&mut g);
+    g.op(OpAuthOutputCount, 1, Some(0));
+    g.num(1);
+    g.check_num("one app successor");
+    own(&mut g);
+    g.num(0);
+    g.op(OpAuthOutputIdx, 2, Some(0));
+    g.op(OpDup, 0, Some(0));
+    g.op(OpTxOutputSpk, 1, Some(37));
+    own(&mut g);
+    g.op(OpTxInputSpk, 1, Some(37));
+    g.check("app script");
+    g.op(OpTxOutputAmount, 1, Some(0));
+    own(&mut g);
+    g.op(OpTxInputAmount, 1, Some(0));
+    g.op(OpNumEqual, 2, Some(0));
+    (g.s, g.labels)
+}
+
+/// Test wallet key: a fixed one in the script-engine tests, a random throwaway one when a node driver sets it.
+static WALLET: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+
+fn wallet_key() -> &'static [u8; 32] {
+    WALLET.get_or_init(|| [0x42; 32])
+}
+
+fn wallet_spk() -> ScriptPublicKey {
+    let key = secp256k1::Keypair::from_seckey_slice(secp256k1::SECP256K1, wallet_key()).unwrap();
+    let script: Vec<u8> = std::iter::once(32).chain(key.x_only_public_key().0.serialize()).chain(std::iter::once(OpCheckSig)).collect();
+    ScriptPublicKey::new(0, script.into())
+}
+
+fn covenant_output(value: u64, redeem: &[u8], authorizing_input: u16, id: Hash) -> TransactionOutput {
+    TransactionOutput {
+        value,
+        script_public_key: pay_to_script_hash_script(redeem),
+        covenant: Some(CovenantBinding::new(authorizing_input, id)),
+    }
+}
+
+/// Input with `pushes` in front of the redeem script push.
+fn input_with(outpoint: TransactionOutpoint, pushes: &[u8], redeem: &[u8]) -> TransactionInput {
+    let mut sig = pushes.to_vec();
+    G::raw_data(&mut sig, redeem);
+    TransactionInput::new_with_compute_budget(outpoint, sig, u64::MAX, 0)
+}
+
+type Labels = HashMap<Vec<u8>, Vec<(usize, String)>>;
+
+struct World {
+    l: Ledger,
+    labels: Labels,
+}
+
+struct Outcome {
+    /// Per input: Ok, or the engine error and the check it failed at.
+    inputs: Vec<Result<u64, (String, String)>>,
+    context: Option<String>,
+    mass: Mass,
+}
+
+impl World {
+    fn coin(&mut self, seed: u16, value: u64, spk: ScriptPublicKey) -> TransactionOutpoint {
+        let mut id = [0xc0; 32];
+        id[..2].copy_from_slice(&seed.to_le_bytes());
+        let outpoint = TransactionOutpoint::new(TransactionId::from_bytes(id), 0);
+        self.l.utxos.insert(outpoint, UtxoEntry::new(value, spk, 0, false, None));
+        outpoint
+    }
+
+    fn covenant(&mut self, seed: u16, redeem: &[u8], value: u64) -> (TransactionOutpoint, Hash) {
+        let coin = self.coin(seed, value + FEE, pay_to_script_hash_script(&[OpTrue]));
+        let out = TransactionOutput::new(value, pay_to_script_hash_script(redeem));
+        let mut tx = new_tx(vec![spend(coin, &[OpTrue])], vec![out], vec![]);
+        tx.populate_genesis_covenants(&[GenesisCovenantGroup::new(0, vec![0])]).unwrap();
+        tx.finalize();
+        let (tx, _) = self.l.accept(tx, &[]).expect("covenant genesis");
+        (TransactionOutpoint::new(tx.id(), 0), tx.outputs[0].covenant.unwrap().covenant_id)
+    }
+
+    /// Signs wallet inputs, sets every compute budget, runs every input, returns masses even when over a limit.
+    fn run(&self, tx: &mut Transaction) -> Outcome {
+        let entries: Vec<UtxoEntry> = tx.inputs.iter().map(|i| self.l.utxos[&i.previous_outpoint].clone()).collect();
+        assert!(tx.outputs.iter().map(|o| o.value).sum::<u64>() <= entries.iter().map(|e| e.amount).sum::<u64>(), "value");
+        let wallet = wallet_spk();
+        for (i, e) in entries.iter().enumerate() {
+            if e.script_public_key == wallet {
+                tx.inputs[i].compute_commit = ComputeCommit::ComputeBudget(
+                    ComputeBudget::checked_covering_script_units(ScriptUnits(100_000)).unwrap(),
+                );
+            }
+        }
+        tx.finalize();
+        for (i, e) in entries.iter().enumerate() {
+            if e.script_public_key == wallet {
+                let m = MutableTransaction::with_entries(tx.clone(), entries.clone());
+                let sig = kaspa_consensus_core::sign::sign_input(
+                    &m.as_verifiable(),
+                    i,
+                    wallet_key(),
+                    kaspa_consensus_core::hashing::sighash_type::SIG_HASH_ALL,
+                );
+                tx.inputs[i].signature_script = sig;
+            }
+        }
+        let mut inputs = vec![];
+        let context = {
+            let m = MutableTransaction::with_entries(tx.clone(), entries.clone());
+            let vtx = m.as_verifiable();
+            match CovenantsContext::from_tx(&vtx) {
+                Err(e) => Some(format!("{e:?}")),
+                Ok(cov) => {
+                    let cache = Cache::new(100);
+                    let reused = SigHashReusedValuesUnsync::new();
+                    for (i, e) in entries.iter().enumerate() {
+                        let ctx = || EngineCtx::new(&cache).with_reused(&reused).with_covenants_ctx(&cov);
+                        let mut vm = TxScriptEngine::from_transaction_input_with_script_units_limit(
+                            &vtx,
+                            &tx.inputs[i],
+                            i,
+                            e,
+                            ctx(),
+                            Default::default(),
+                            ScriptUnits(u64::MAX),
+                        );
+                        let r = vm.execute();
+                        let units = vm.used_script_units().0;
+                        inputs.push(r.map(|_| units).map_err(|err| {
+                            let vm = TxScriptEngine::from_transaction_input_with_script_units_limit(
+                                &vtx,
+                                &tx.inputs[i],
+                                i,
+                                e,
+                                ctx(),
+                                Default::default(),
+                                ScriptUnits(u64::MAX),
+                            );
+                            (format!("{err:?}").chars().take(90).collect(), self.locate(vm, &tx.inputs[i].signature_script))
+                        }));
+                    }
+                    None
+                }
+            }
+        };
+        for (i, r) in inputs.iter().enumerate() {
+            if let Ok(units) = r {
+                let budget = ComputeBudget::checked_covering_script_units(ScriptUnits(*units)).unwrap();
+                tx.inputs[i].compute_commit = ComputeCommit::ComputeBudget(budget);
+            }
+        }
+        tx.finalize();
+        let calc = MassCalculator::new_with_consensus_params(&MAINNET_PARAMS);
+        let m = calc.calc_non_contextual_masses(tx);
+        let storage = calc
+            .calc_contextual_masses(&MutableTransaction::with_entries(tx.clone(), entries).as_verifiable())
+            .map_or(u64::MAX, |m| m.storage_mass);
+        let mass =
+            Mass { bytes: transaction_estimated_serialized_size(tx), compute: m.compute_mass, transient: m.transient_mass, storage };
+        Outcome { inputs, context, mass }
+    }
+
+    /// Runs the finished transaction once more with every input limited to its own declared compute budget.
+    fn within_budgets(&self, tx: &Transaction) {
+        let entries: Vec<UtxoEntry> = tx.inputs.iter().map(|i| self.l.utxos[&i.previous_outpoint].clone()).collect();
+        let m = MutableTransaction::with_entries(tx.clone(), entries.clone());
+        let vtx = m.as_verifiable();
+        let cov = CovenantsContext::from_tx(&vtx).unwrap();
+        let cache = Cache::new(100);
+        let reused = SigHashReusedValuesUnsync::new();
+        for (i, e) in entries.iter().enumerate() {
+            let ctx = EngineCtx::new(&cache).with_reused(&reused).with_covenants_ctx(&cov);
+            let limit = tx.inputs[i].compute_commit.allowed_script_units();
+            TxScriptEngine::from_transaction_input_with_script_units_limit(&vtx, &tx.inputs[i], i, e, ctx, Default::default(), limit)
+                .execute()
+                .unwrap_or_else(|e| panic!("input {i} within its budget: {e:?}"));
+        }
+    }
+
+    /// Replays the redeem script opcode by opcode and names the check at which it stops.
+    fn locate<T: kaspa_consensus_core::tx::VerifiableTransaction>(
+        &self,
+        mut vm: TxScriptEngine<T, SigHashReusedValuesUnsync>,
+        sig: &[u8],
+    ) -> String {
+        let ops: Vec<_> = kaspa_txscript::parse_script::<T, SigHashReusedValuesUnsync>(sig).map(|o| o.unwrap()).collect();
+        let n = ops.len();
+        let mut redeem = vec![];
+        for (i, op) in ops.into_iter().enumerate() {
+            if i + 1 == n {
+                let bytes = op.serialize();
+                let skip = match bytes[0] {
+                    OpPushData1 => 2,
+                    OpPushData2 => 3,
+                    OpPushData4 => 5,
+                    _ => 1,
+                };
+                redeem = bytes[skip..].to_vec();
+            } else {
+                vm.execute_opcode(op).unwrap();
+            }
+        }
+        let mut at = 0;
+        for op in kaspa_txscript::parse_script::<T, SigHashReusedValuesUnsync>(&redeem) {
+            let op = op.unwrap();
+            let len = op.serialize().len();
+            let name = format!("{op}").split(' ').next().unwrap().to_string();
+            if vm.execute_opcode(op).is_err() {
+                let label = self.labels.get(&redeem).and_then(|l| l.iter().find(|(o, _)| *o == at)).map(|(_, l)| l.clone());
+                return label.unwrap_or_else(|| format!("opcode {name}"));
+            }
+            at += len;
+        }
+        "final stack".to_string()
+    }
+
+    fn accept(&mut self, tx: &Transaction) {
+        for input in &tx.inputs {
+            self.l.utxos.remove(&input.previous_outpoint).unwrap();
+        }
+        for (i, out) in tx.outputs.iter().enumerate() {
+            let entry = UtxoEntry::new(out.value, out.script_public_key.clone(), 0, false, out.covenant.map(|c| c.covenant_id));
+            self.l.utxos.insert(TransactionOutpoint::new(tx.id(), i as u32), entry);
+        }
+    }
+}
+
+fn verdict(m: &Mass) -> String {
+    let l = MAINNET_PARAMS.block_mass_limits;
+    let over: Vec<String> = [("compute", m.compute, l.compute), ("transient", m.transient, l.transient), ("storage", m.storage, l.storage)]
+        .iter()
+        .filter(|(_, a, b)| a > b)
+        .map(|(n, a, b)| format!("{n} by {}", a - b))
+        .collect();
+    if over.is_empty() {
+        format!("FITS (left: compute {} transient {})", l.compute - m.compute, l.transient - m.transient)
+    } else {
+        format!("OVER {}", over.join(", "))
+    }
+}
+
+fn show(what: &str, m: &Mass) {
+    println!(
+        "RCPT {what}: tx_bytes={} compute={} transient={} storage={} {}",
+        m.bytes,
+        m.compute,
+        m.transient,
+        m.storage,
+        verdict(m)
+    );
+}
+
+fn scrambled(pf: &Proof, seed: u64) -> Proof {
+    fn walk(v: &mut Value, next: &mut impl FnMut() -> u32) {
+        match v {
+            Value::Array(a) => a.iter_mut().for_each(|x| walk(x, next)),
+            Value::Object(o) => o.values_mut().for_each(|x| walk(x, next)),
+            Value::Number(_) => *v = Value::from(next()),
+            _ => {}
+        }
+    }
+    let words = lcg_words(seed, 1 << 20);
+    let mut i = 0;
+    let mut next = || {
+        i = (i + 1) % words.len();
+        words[i]
+    };
+    let mut j = pf.j.clone();
+    let before = j["proof"].clone();
+    walk(&mut j["proof"], &mut next);
+    assert_ne!(before, j["proof"]);
+    walk(&mut j["statement"]["output_digest"], &mut next);
+    for k in ["z", "alpha", "coeff", "oods_quotient_coef", "fri_alphas", "fri_input", "query_x", "query_y"] {
+        walk(&mut j["debug"][k], &mut next);
+    }
+    walk(&mut j["debug"]["query_bits"], &mut || next() & 1);
+    Proof { j }
+}
+
+fn opcode_count(redeem: &[u8]) -> Vec<(&'static str, usize)> {
+    let ops: Vec<u8> = kaspa_txscript::parse_script::<kaspa_consensus_core::tx::PopulatedTransaction, SigHashReusedValuesUnsync>(redeem)
+        .map(|o| o.unwrap().serialize()[0])
+        .collect();
+    [
+        ("Dot", OpFieldDot),
+        ("Gather", OpGather),
+        ("BitProduct", OpFieldBitProduct),
+        ("FieldInv", OpFieldInv),
+        ("BatchInv", OpFieldBatchInv),
+        ("Fold", OpFieldFold),
+        ("MultiVerify", OpMerkleMultiVerify),
+        ("Reduce", OpFieldReduce),
+    ]
+    .into_iter()
+    .map(|(n, c)| (n, ops.iter().filter(|o| **o == c).count()))
+    .collect()
+}
+
+/// Env: STWO_PROOF_JSON, ONETX_KS (query count), RCPT_LAYOUTS (default "A,At,Bt"; t = without the context copy),
+/// RCPT_NEG=0 skips the rejection tests, RCPT_LONG=1 uses the 71-byte statement.
+#[test]
+fn receipt_measure() {
+    let pf = load_proof();
+    let nq = pf.c("n_queries") as usize;
+    let k = env_list("ONETX_KS", &nq.to_string())[0];
+    let long = std::env::var("RCPT_LONG").is_ok_and(|v| v == "1");
+    let digest = hv(&pf.j["statement"]["output_digest"]);
+    println!("RCPT proof: {nq} queries, {k} verified ({})", if k == nq { "full proof" } else { "truncated run" });
+    {
+        let b = build_opts(&pf, &Opts { vector: true, onetx: vec![k], ..Default::default() });
+        let built = &b.onetx[0].1;
+        let (mut tx, entry) = measure::standalone(&built.redeem, &built.payload);
+        let mut w = World { l: Ledger::default(), labels: HashMap::new() };
+        w.l.utxos.insert(tx.inputs[0].previous_outpoint, entry);
+        let o = w.run(&mut tx);
+        assert!(o.inputs[0].is_ok(), "{:?}", o.inputs);
+        println!("RCPT opcodes: {:?}", opcode_count(&built.redeem));
+        show("verify only (published script)", &o.mass);
+    }
+    for layout in std::env::var("RCPT_LAYOUTS").unwrap_or_else(|_| "A,At,Bt".into()).split(',') {
+        receipt_layout(&pf, k, layout, long, &digest);
+    }
+}
+
+fn receipt_layout(pf: &Proof, k: usize, layout: &str, long: bool, digest: &[u8]) {
+    let companion = layout.starts_with('B');
+    let svc = Svc { target: [0; 32], trim: layout.ends_with('t'), companion, scramble: false, long_statement: long };
+    let opts = |svc| Opts { vector: true, onetx: vec![k], svc: Some(svc), ..Default::default() };
+    let b = build_opts(pf, &opts(svc));
+    let built = &b.onetx[0].1;
+    for seed in [1, 2] {
+        let s = build_opts(&scrambled(pf, seed), &opts(Svc { scramble: true, target: [seed as u8; 32], ..svc }));
+        assert_eq!(s.digest == b.digest, false);
+        assert!(s.onetx[0].1.redeem == built.redeem, "the script depends on the proof");
+        assert_ne!(s.onetx[0].1.payload, built.payload);
+    }
+    println!("RCPT {layout}: script identical when built from two scrambled proofs");
+
+    let mut w = World { l: Ledger::default(), labels: HashMap::new() };
+    let verifier = built.redeem.clone();
+    w.labels.insert(verifier.clone(), built.labels.clone());
+    let slot = if companion {
+        let (s, l) = companion_slot(&verifier, long);
+        w.labels.insert(s.clone(), l);
+        s
+    } else {
+        verifier.clone()
+    };
+    let (slot_at, sid) = w.covenant(1, &slot, VALUE);
+    let mut apps = vec![];
+    let other_digest = b2s(&[digest]);
+    for (i, d) in [digest, digest, &other_digest[..]].into_iter().enumerate() {
+        let (redeem, l) = app_redeem(sid, d, long, i as u8);
+        w.labels.insert(redeem.clone(), l);
+        let (at, id) = w.covenant(10 + i as u16, &redeem, APP_VALUE);
+        apps.push((redeem, at, id));
+    }
+    let target = apps[0].2;
+    let payload_for = |digest: &[u8], target: &[u8], from: &[u8]| {
+        let mut p = from.to_vec();
+        p[..32].copy_from_slice(digest);
+        p[32..64].copy_from_slice(target);
+        p
+    };
+    let payload = payload_for(digest, &target.as_bytes(), &built.payload);
+    let receipt = receipt_redeem(long, digest, &target.as_bytes());
+    let receipt_of = |d: &[u8], t: &[u8]| {
+        let r = receipt_redeem(long, d, t);
+        let l = receipt_code(long).1.into_iter().map(|(at, l)| (at + 65, l)).collect::<Vec<_>>();
+        (r, l)
+    };
+    let (_, l) = receipt_of(digest, &target.as_bytes());
+    w.labels.insert(receipt.clone(), l);
+    let pays = RECEIPT_VALUE + FEE;
+    let coin = match companion {
+        true => w.coin(2, pays, pay_to_script_hash_script(&verifier)),
+        false => w.coin(2, pays, wallet_spk()),
+    };
+    let coin2 = match companion {
+        true => w.coin(3, pays, pay_to_script_hash_script(&verifier)),
+        false => w.coin(3, pays, wallet_spk()),
+    };
+    // stmt: raw first push(es) of the slot's signature script.
+    let serve_at = |slot_at: TransactionOutpoint, coin: TransactionOutpoint, stmt: &[u8], payload: &[u8], outputs: Vec<TransactionOutput>| {
+        let inputs = match companion {
+            true => vec![input_with(slot_at, stmt, &slot), input_with(coin, &built.sig, &verifier)],
+            false => vec![
+                input_with(slot_at, &[stmt, &built.sig].concat(), &slot),
+                TransactionInput::new_with_compute_budget(coin, vec![], u64::MAX, 0),
+            ],
+        };
+        new_tx(inputs, outputs, payload.to_vec())
+    };
+    let serve = |stmt: &[u8], payload: &[u8], outputs: Vec<TransactionOutput>| serve_at(slot_at, coin, stmt, payload, outputs);
+    let good = || vec![covenant_output(VALUE, &slot, 0, sid), covenant_output(RECEIPT_VALUE, &receipt, 0, sid)];
+    const EMPTY: &[u8] = &[OpFalse];
+
+    let mut tx = serve(EMPTY, &payload, good());
+    let o = w.run(&mut tx);
+    assert!(o.context.is_none() && o.inputs.iter().all(|r| r.is_ok()), "{layout}: {:?} {:?}", o.context, o.inputs);
+    println!(
+        "RCPT {layout}: slot script {} B, verifier script {} B, payload {} B, receipt script {} B, sibling-length pushes {} B, opcodes {:?}",
+        slot.len(),
+        verifier.len(),
+        payload.len(),
+        receipt.len(),
+        built.sig.len(),
+        opcode_count(&verifier)
+    );
+    w.within_budgets(&tx);
+    show(&format!("{layout} verify + receipt"), &o.mass);
+    assert!(tx.inputs.iter().all(|i| i.signature_script.len() <= MAINNET_PARAMS.max_signature_script_len));
+    {
+        let mut out = good();
+        out.push(TransactionOutput::new(FEE / 2, wallet_spk()));
+        let o = w.run(&mut serve(EMPTY, &payload, out));
+        assert!(o.inputs.iter().all(|r| r.is_ok()));
+        show(&format!("{layout} verify + receipt + change output"), &o.mass);
+    }
+
+    let mut after = World { l: w.l.clone(), labels: w.labels.clone() };
+    after.accept(&tx);
+    let receipt_at = TransactionOutpoint::new(tx.id(), 1);
+    // The recreated slot serves a second request, for another target.
+    {
+        let t2 = apps[1].2.as_bytes();
+        let r2 = receipt_redeem(long, digest, &t2);
+        let out = vec![covenant_output(VALUE, &slot, 0, sid), covenant_output(RECEIPT_VALUE, &r2, 0, sid)];
+        let mut again = serve_at(TransactionOutpoint::new(tx.id(), 0), coin2, EMPTY, &payload_for(digest, &t2, &payload), out);
+        let o = after.run(&mut again);
+        assert!(o.inputs.iter().all(|r| r.is_ok()), "{:?}", o.inputs);
+        println!("RCPT {layout}: the recreated slot served a second request for another target");
+    }
+    let stmt = statement_push(long, digest);
+    let consume = |at: TransactionOutpoint, redeem: &[u8], stmt: &[u8], apps: &[&(Vec<u8>, TransactionOutpoint, Hash)]| {
+        let mut inputs = vec![input_with(at, stmt, redeem)];
+        let mut outputs = vec![TransactionOutput::new(RECEIPT_VALUE - FEE, wallet_spk())];
+        for (i, (r, at, id)) in apps.iter().enumerate() {
+            inputs.push(input_with(*at, &[], r));
+            outputs.push(covenant_output(APP_VALUE, r, i as u16 + 1, *id));
+        }
+        new_tx(inputs, outputs, vec![])
+    };
+    let mut c = consume(receipt_at, &receipt, &stmt, &[&apps[0]]);
+    let o = after.run(&mut c);
+    assert!(o.inputs.iter().all(|r| r.is_ok()), "{:?}", o.inputs);
+    after.within_budgets(&c);
+    show(&format!("{layout} consume"), &o.mass);
+    if std::env::var("RCPT_NEG").is_ok_and(|v| v == "0") {
+        return;
+    }
+
+    // --- rejections: (input that must refuse, where); every other input must accept.
+    let mut n = 0;
+    let mut reject = |w: &World, name: &str, mut tx: Transaction, input: usize, want: &str| {
+        let o = w.run(&mut tx);
+        assert!(o.context.is_none(), "{name}: {:?}", o.context);
+        let (err, at) = o.inputs[input].clone().expect_err(&format!("{layout} {name}: accepted"));
+        println!("RCPT-NEG {layout} | {name} | input {input} | {at} | {err}");
+        let slot_labels = ["exactly two service outputs", "slot script", "slot value", "receipt script", "target is not the service", "final stack"];
+        match want {
+            "verifier" => assert!(!slot_labels.contains(&at.as_str()), "{name}: stopped at {at}"),
+            _ => assert_eq!(at, want, "{name}"),
+        }
+        for (i, r) in o.inputs.iter().enumerate().filter(|(i, _)| *i != input) {
+            assert!(r.is_ok(), "{name}: input {i} also failed: {r:?}");
+        }
+        n += 1;
+    };
+    let v_in = companion as usize;
+    let len = payload.len();
+    let q0 = b.onetx_layout.0;
+    let mut spots = vec![
+        ("setup data", 64 + 40),
+        ("first query data", q0 + 40),
+        ("middle", q0 + (len - q0) / 2),
+        ("three quarters", q0 + (len - q0) / 4 * 3),
+        ("last bytes", len - 40),
+    ];
+    spots.extend(b.pow_offsets.iter().map(|&(n, o)| (n, o)));
+    spots.extend(b.round_pow_offsets.iter().map(|&o| ("round proof-of-work nonce", o)));
+    for (what, at) in spots {
+        let mut p = payload.clone();
+        p[at] ^= 1;
+        reject(&w, &format!("tampered proof: {what}"), serve(EMPTY, &p, good()), v_in, "verifier");
+    }
+    let slot_out = || covenant_output(VALUE, &slot, 0, sid);
+    let rcpt_out = |r: &[u8]| covenant_output(RECEIPT_VALUE, r, 0, sid);
+    let (wrong_digest, _) = receipt_of(&other_digest, &target.as_bytes());
+    let (wrong_target, _) = receipt_of(digest, &apps[1].2.as_bytes());
+    reject(&w, "receipt with a different digest", serve(EMPTY, &payload, vec![slot_out(), rcpt_out(&wrong_digest)]), 0, "receipt script");
+    reject(
+        &w,
+        "different digest in payload and receipt",
+        serve(EMPTY, &payload_for(&other_digest, &target.as_bytes(), &payload), vec![slot_out(), rcpt_out(&wrong_digest)]),
+        v_in,
+        "verifier",
+    );
+    reject(&w, "receipt for another target", serve(EMPTY, &payload, vec![slot_out(), rcpt_out(&wrong_target)]), 0, "receipt script");
+    let self_target = receipt_of(digest, &sid.as_bytes()).0;
+    reject(
+        &w,
+        "target is the service itself",
+        serve(EMPTY, &payload_for(digest, &sid.as_bytes(), &payload), vec![slot_out(), rcpt_out(&self_target)]),
+        0,
+        "target is not the service",
+    );
+    reject(&w, "slot not recreated (one service output)", serve(EMPTY, &payload, vec![rcpt_out(&receipt)]), 0, "exactly two service outputs");
+    reject(
+        &w,
+        "slot not recreated (two receipts)",
+        serve(EMPTY, &payload, vec![rcpt_out(&receipt), rcpt_out(&receipt)]),
+        0,
+        "slot script",
+    );
+    reject(
+        &w,
+        "slot recreated with another script",
+        serve(EMPTY, &payload, vec![covenant_output(VALUE, &[OpTrue], 0, sid), rcpt_out(&receipt)]),
+        0,
+        "slot script",
+    );
+    for (what, v) in [("lower", VALUE - 1), ("higher", VALUE + 1)] {
+        reject(
+            &w,
+            &format!("slot value 1 sompi {what}"),
+            serve(EMPTY, &payload, vec![covenant_output(v, &slot, 0, sid), rcpt_out(&receipt)]),
+            0,
+            "slot value",
+        );
+    }
+    let half = |r: &[u8]| covenant_output(RECEIPT_VALUE / 2, r, 0, sid);
+    reject(
+        &w,
+        "second receipt",
+        serve(EMPTY, &payload, vec![slot_out(), half(&receipt), half(&receipt)]),
+        0,
+        "exactly two service outputs",
+    );
+    // Receipt bound to a foreign covenant: an extra input owns that covenant and authorizes the output.
+    let (foreign_at, foreign_id) = w.covenant(30, &[OpTrue], VALUE);
+    let mut t = serve(EMPTY, &payload, vec![slot_out(), covenant_output(RECEIPT_VALUE, &receipt, 2, foreign_id)]);
+    t.inputs.push(spend(foreign_at, &[OpTrue]));
+    reject(&w, "receipt under another covenant id", t, 0, "exactly two service outputs");
+    let mut plain = rcpt_out(&receipt);
+    plain.covenant = None;
+    reject(&w, "receipt without a covenant", serve(EMPTY, &payload, vec![slot_out(), plain]), 0, "exactly two service outputs");
+
+    // Forged statement on the serving slot: an application that believes `other_digest` spends beside it.
+    let forged = statement_push(long, &other_digest);
+    let app = &apps[2];
+    for (what, first) in [("forged statement on the slot entry", forged.clone()), ("forged statement before the empty push", [&forged[..], EMPTY].concat())]
+    {
+        let mut t = serve(&first, &payload, good());
+        t.outputs.push(covenant_output(APP_VALUE, &app.0, t.inputs.len() as u16, app.2));
+        t.inputs.push(input_with(app.1, &[], &app.0));
+        reject(&w, what, t, 0, "final stack");
+    }
+    if companion {
+        let fake = w.coin(31, pays, pay_to_script_hash_script(&[OpTrue]));
+        let mut t = serve(EMPTY, &payload, good());
+        t.inputs[1] = spend(fake, &[OpTrue]);
+        reject(&w, "another script in the verifier input", t, 0, "verifier script");
+    }
+
+    // Consumer side.
+    let a = &after;
+    reject(a, "consumer with a different digest", consume(receipt_at, &receipt, &stmt, &[&apps[0], &apps[2]]), 2, "service statement");
+    let forged_tx = consume(receipt_at, &receipt, &forged, &[&apps[2]]);
+    {
+        let o = a.run(&mut forged_tx.clone());
+        assert!(o.inputs[1].is_ok() && o.inputs[0].is_err());
+    }
+    // The target must be present for the statement check to be what stops this one; its own app input then refuses too.
+    {
+        let mut t = consume(receipt_at, &receipt, &forged, &[&apps[0], &apps[2]]);
+        let o = a.run(&mut t);
+        let at = |i: usize| o.inputs[i].clone().map_err(|e| e.1);
+        assert_eq!(at(0).unwrap_err(), "statement");
+        assert_eq!(at(1).unwrap_err(), "service statement");
+        assert!(at(2).is_ok());
+        println!("RCPT-NEG {layout} | receipt spent with a forged statement | input 0 | statement | the deceived application input accepts, the receipt refuses");
+    }
+    reject(a, "receipt spent with another application only", consume(receipt_at, &receipt, &stmt, &[&apps[1]]), 0, "target co-spent");
+    reject(a, "receipt spent alone", consume(receipt_at, &receipt, &stmt, &[]), 0, "target co-spent");
+    let mut t = consume(receipt_at, &receipt, &stmt, &[&apps[0]]);
+    t.outputs[0] = covenant_output(RECEIPT_VALUE - FEE, &receipt, 0, sid);
+    reject(a, "receipt authorizes a new service output", t, 0, "final stack");
+    // A receipt script under another covenant id does not convince the application.
+    let mut fake_world = World { l: after.l.clone(), labels: after.labels.clone() };
+    let (fake_at, _) = fake_world.covenant(32, &receipt, RECEIPT_VALUE);
+    reject(&fake_world, "receipt issued by another covenant", consume(fake_at, &receipt, &stmt, &[&apps[0]]), 1, "one service input");
+    println!("RCPT {layout}: {} rejections, each at the intended check", n + 1);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Transactions of the one-transaction service for a driver that talks to real nodes: the same scripts and
+// builders as `receipt_measure`, with outpoints supplied by the caller. One-input layout only.
+pub mod node_kit {
+    use super::*;
+
+    pub const RECEIPT: u64 = RECEIPT_VALUE;
+    pub const APP: u64 = APP_VALUE;
+    /// Value of each wallet coin that pays for one receipt and its fee.
+    pub const COIN: u64 = RECEIPT_VALUE + FEE;
+
+    pub fn set_wallet(key: [u8; 32]) {
+        WALLET.set(key).expect("wallet key already used");
+    }
+
+    pub fn wallet_xonly() -> [u8; 32] {
+        wallet_spk().script()[1..33].try_into().unwrap()
+    }
+
+    pub fn p2sh_hash(redeem: &[u8]) -> [u8; 32] {
+        pay_to_script_hash_script(redeem).script()[2..34].try_into().unwrap()
+    }
+
+    #[derive(Clone)]
+    pub struct Built {
+        pub tx: Transaction,
+        pub bytes: u64,
+        pub compute: u64,
+        pub transient: u64,
+        pub storage: u64,
+        /// Local engine result per input: "ok" or "where it stops: error".
+        pub engine: Vec<String>,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    pub enum Serve {
+        Good,
+        TamperedProof(usize),
+        WrongDigestReceipt,
+        SlotNotRecreated,
+    }
+
+    pub struct NodeKit {
+        w: World,
+        slot: Vec<u8>,
+        sig: Vec<u8>,
+        payload: Vec<u8>,
+        pub digest: Vec<u8>,
+        pub other_digest: Vec<u8>,
+        pub sid: Option<Hash>,
+        pub first_query_at: usize,
+    }
+
+    impl NodeKit {
+        pub fn new(k: usize, trim: bool) -> Self {
+            let pf = load_proof();
+            assert_eq!(pf.c("n_queries") as usize, k, "full proof only");
+            let digest = hv(&pf.j["statement"]["output_digest"]);
+            let svc = Svc { target: [0; 32], trim, companion: false, scramble: false, long_statement: false };
+            let b = build_opts(&pf, &Opts { vector: true, onetx: vec![k], svc: Some(svc), ..Default::default() });
+            let built = &b.onetx[0].1;
+            println!("RN opcodes {:?}", opcode_count(&built.redeem));
+            let mut w = World { l: Ledger::default(), labels: HashMap::new() };
+            w.labels.insert(built.redeem.clone(), built.labels.clone());
+            Self {
+                w,
+                slot: built.redeem.clone(),
+                sig: built.sig.clone(),
+                payload: built.payload.clone(),
+                other_digest: b2s(&[&digest]).to_vec(),
+                digest,
+                sid: None,
+                first_query_at: b.onetx_layout.0,
+            }
+        }
+
+        pub fn slot(&self) -> &[u8] {
+            &self.slot
+        }
+
+        pub fn payload_len(&self) -> usize {
+            self.payload.len()
+        }
+
+        pub fn add_utxo(&mut self, at: TransactionOutpoint, entry: UtxoEntry) {
+            self.w.l.utxos.insert(at, entry);
+        }
+
+        pub fn accept(&mut self, tx: &Transaction) {
+            self.w.accept(tx);
+        }
+
+        pub fn app(&mut self, digest: &[u8], tag: u8) -> Vec<u8> {
+            let (redeem, l) = app_redeem(self.sid.unwrap(), digest, false, tag);
+            self.w.labels.insert(redeem.clone(), l);
+            redeem
+        }
+
+        fn finish(&self, mut tx: Transaction, fallback: Option<&Transaction>) -> Built {
+            let o = self.w.run(&mut tx);
+            assert!(o.context.is_none(), "{:?}", o.context);
+            if let Some(f) = fallback {
+                // An input that fails locally has no measured cost: declare what the valid transaction declares.
+                for (i, r) in o.inputs.iter().enumerate().filter(|(_, r)| r.is_err()) {
+                    let _ = r;
+                    tx.inputs[i].compute_commit = f.inputs[i.min(f.inputs.len() - 1)].compute_commit;
+                }
+                tx.finalize();
+            }
+            tx.set_storage_mass(o.mass.storage);
+            Built {
+                bytes: o.mass.bytes,
+                compute: o.mass.compute,
+                transient: o.mass.transient,
+                storage: o.mass.storage,
+                engine: o.inputs.iter().map(|r| r.as_ref().map_or_else(|(e, at)| format!("{at}: {e}"), |_| "ok".into())).collect(),
+                tx,
+            }
+        }
+
+        /// Wallet inputs to: one new covenant per redeem script, then plain wallet coins, then change.
+        pub fn genesis(&self, from: &[TransactionOutpoint], covenants: &[(&[u8], u64)], coins: &[u64], fee: u64) -> Built {
+            let total: u64 = from.iter().map(|o| self.w.l.utxos[o].amount).sum();
+            let mut outputs: Vec<_> =
+                covenants.iter().map(|(r, v)| TransactionOutput::new(*v, pay_to_script_hash_script(r))).collect();
+            outputs.extend(coins.iter().map(|v| TransactionOutput::new(*v, wallet_spk())));
+            let spent: u64 = outputs.iter().map(|o| o.value).sum();
+            outputs.push(TransactionOutput::new(total - spent - fee, wallet_spk()));
+            let inputs = from.iter().map(|o| TransactionInput::new_with_compute_budget(*o, vec![], u64::MAX, 0)).collect();
+            let mut tx = new_tx(inputs, outputs, vec![]);
+            let groups: Vec<_> = (0..covenants.len() as u32).map(|i| GenesisCovenantGroup::new(0, vec![i])).collect();
+            tx.populate_genesis_covenants(&groups).unwrap();
+            self.finish(tx, None)
+        }
+
+        pub fn receipt(&self, digest: &[u8], target: Hash) -> Vec<u8> {
+            receipt_redeem(false, digest, &target.as_bytes())
+        }
+
+        pub fn serve(
+            &mut self,
+            slot_at: TransactionOutpoint,
+            coin: TransactionOutpoint,
+            target: Hash,
+            fee: u64,
+            kind: Serve,
+            good: Option<&Transaction>,
+        ) -> Built {
+            let sid = self.sid.unwrap();
+            let digest = if kind == Serve::WrongDigestReceipt { &self.other_digest } else { &self.digest };
+            let receipt = self.receipt(digest, target);
+            let labels = receipt_code(false).1.into_iter().map(|(at, l)| (at + 65, l)).collect();
+            self.w.labels.insert(receipt.clone(), labels);
+            let mut payload = self.payload.clone();
+            payload[..32].copy_from_slice(&self.digest);
+            payload[32..64].copy_from_slice(&target.as_bytes());
+            if let Serve::TamperedProof(at) = kind {
+                payload[at] ^= 1;
+            }
+            let value = self.w.l.utxos[&coin].amount - fee;
+            let mut outputs = vec![covenant_output(VALUE, &self.slot, 0, sid), covenant_output(value, &receipt, 0, sid)];
+            if kind == Serve::SlotNotRecreated {
+                outputs.remove(0);
+            }
+            let inputs = vec![
+                input_with(slot_at, &[&[OpFalse], &self.sig[..]].concat(), &self.slot),
+                TransactionInput::new_with_compute_budget(coin, vec![], u64::MAX, 0),
+            ];
+            self.finish(new_tx(inputs, outputs, payload), good)
+        }
+
+        /// Receipt (naming the proof's digest) plus one application input that is recreated.
+        pub fn consume(
+            &self,
+            receipt_at: TransactionOutpoint,
+            target: Hash,
+            apps: &[(&[u8], TransactionOutpoint, Hash)],
+            fee: u64,
+            good: Option<&Transaction>,
+        ) -> Built {
+            let mut inputs = vec![input_with(receipt_at, &statement_push(false, &self.digest), &self.receipt(&self.digest, target))];
+            let mut outputs = vec![TransactionOutput::new(self.w.l.utxos[&receipt_at].amount - fee, wallet_spk())];
+            for (i, (r, at, id)) in apps.iter().enumerate() {
+                inputs.push(input_with(*at, &[], r));
+                outputs.push(covenant_output(APP_VALUE, r, i as u16 + 1, *id));
+            }
+            self.finish(new_tx(inputs, outputs, vec![]), good)
+        }
+    }
 }

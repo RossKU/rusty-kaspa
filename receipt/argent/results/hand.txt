@@ -1,0 +1,258 @@
+three-batch-nospeed conj96 RCPT proof: 10 queries, 10 verified (full proof)
+three-batch-nospeed conj96 RCPT opcodes: [("Dot", 417), ("Gather", 139), ("BitProduct", 494), ("FieldInv", 0), ("BatchInv", 0), ("Fold", 0), ("MultiVerify", 0), ("Reduce", 0)]
+three-batch-nospeed conj96 RCPT verify only (published script): tx_bytes=145237 compute=401407 transient=580948 storage=52 FITS (left: compute 98593 transient 419052)
+three-batch-nospeed conj96 RCPT A: script identical when built from two scrambled proofs
+three-batch-nospeed conj96 RCPT A: slot script 52510 B, verifier script 52510 B, payload 92456 B, receipt script 95 B, sibling-length pushes 0 B, opcodes [("Dot", 417), ("Gather", 140), ("BitProduct", 494), ("FieldInv", 0), ("BatchInv", 0), ("Fold", 0), ("MultiVerify", 0), ("Reduce", 0)]
+three-batch-nospeed conj96 RCPT A verify + receipt: tx_bytes=145412 compute=402952 transient=581648 storage=36176 FITS (left: compute 97048 transient 418352)
+three-batch-nospeed conj96 RCPT-PART A serve input 0: signature script 52514 B, script units 25588814, ComputeBudget(ComputeBudget(2558))
+three-batch-nospeed conj96 RCPT-PART A serve input 1: signature script 66 B, script units 100001, ComputeBudget(ComputeBudget(10))
+three-batch-nospeed conj96 RCPT A verify + receipt + change output: tx_bytes=145464 compute=403364 transient=581856 storage=76176 FITS (left: compute 96636 transient 418144)
+three-batch-nospeed conj96 RCPT A: the recreated slot served a second request for another target
+three-batch-nospeed conj96 RCPT A consume: tx_bytes=590 compute=1320 transient=2360 storage=9456 FITS (left: compute 498680 transient 997640)
+three-batch-nospeed conj96 RCPT-PART A consume input 0: signature script 140 B, script units 436, ComputeBudget(ComputeBudget(0))
+three-batch-nospeed conj96 RCPT-PART A consume input 1: signature script 109 B, script units 413, ComputeBudget(ComputeBudget(0))
+three-batch-nospeed conj96 RCPT At: script identical when built from two scrambled proofs
+three-batch-nospeed conj96 RCPT At: slot script 51682 B, verifier script 51682 B, payload 90736 B, receipt script 95 B, sibling-length pushes 0 B, opcodes [("Dot", 417), ("Gather", 140), ("BitProduct", 494), ("FieldInv", 0), ("BatchInv", 0), ("Fold", 0), ("MultiVerify", 0), ("Reduce", 0)]
+three-batch-nospeed conj96 RCPT At verify + receipt: tx_bytes=142864 compute=399104 transient=571456 storage=36176 FITS (left: compute 100896 transient 428544)
+three-batch-nospeed conj96 RCPT-PART At serve input 0: signature script 51686 B, script units 25450806, ComputeBudget(ComputeBudget(2545))
+three-batch-nospeed conj96 RCPT-PART At serve input 1: signature script 66 B, script units 100001, ComputeBudget(ComputeBudget(10))
+three-batch-nospeed conj96 RCPT At verify + receipt + change output: tx_bytes=142916 compute=399516 transient=571664 storage=76176 FITS (left: compute 100484 transient 428336)
+three-batch-nospeed conj96 RCPT At: the recreated slot served a second request for another target
+three-batch-nospeed conj96 RCPT At consume: tx_bytes=590 compute=1320 transient=2360 storage=9456 FITS (left: compute 498680 transient 997640)
+three-batch-nospeed conj96 RCPT-PART At consume input 0: signature script 140 B, script units 436, ComputeBudget(ComputeBudget(0))
+three-batch-nospeed conj96 RCPT-PART At consume input 1: signature script 109 B, script units 413, ComputeBudget(ComputeBudget(0))
+three-batch-nospeed conj96 RCPT B: script identical when built from two scrambled proofs
+three-batch-nospeed conj96 RCPT B: slot script 124 B, verifier script 52428 B, payload 92456 B, receipt script 95 B, sibling-length pushes 0 B, opcodes [("Dot", 417), ("Gather", 140), ("BitProduct", 494), ("FieldInv", 0), ("BatchInv", 0), ("Fold", 0), ("MultiVerify", 0), ("Reduce", 0)]
+three-batch-nospeed conj96 RCPT B verify + receipt: tx_bytes=145390 compute=401930 transient=581560 storage=36176 FITS (left: compute 98070 transient 418440)
+three-batch-nospeed conj96 RCPT-PART B serve input 0: signature script 127 B, script units 1055, ComputeBudget(ComputeBudget(0))
+three-batch-nospeed conj96 RCPT-PART B serve input 1: signature script 52431 B, script units 25587913, ComputeBudget(ComputeBudget(2558))
+three-batch-nospeed conj96 RCPT B verify + receipt + change output: tx_bytes=145442 compute=402342 transient=581768 storage=76176 FITS (left: compute 97658 transient 418232)
+three-batch-nospeed conj96 RCPT B: the recreated slot served a second request for another target
+three-batch-nospeed conj96 RCPT B consume: tx_bytes=590 compute=1320 transient=2360 storage=9456 FITS (left: compute 498680 transient 997640)
+three-batch-nospeed conj96 RCPT-PART B consume input 0: signature script 140 B, script units 436, ComputeBudget(ComputeBudget(0))
+three-batch-nospeed conj96 RCPT-PART B consume input 1: signature script 109 B, script units 413, ComputeBudget(ComputeBudget(0))
+three-batch-nospeed conj96 RCPT Bt: script identical when built from two scrambled proofs
+three-batch-nospeed conj96 RCPT Bt: slot script 124 B, verifier script 51600 B, payload 90736 B, receipt script 95 B, sibling-length pushes 0 B, opcodes [("Dot", 417), ("Gather", 140), ("BitProduct", 494), ("FieldInv", 0), ("BatchInv", 0), ("Fold", 0), ("MultiVerify", 0), ("Reduce", 0)]
+three-batch-nospeed conj96 RCPT Bt verify + receipt: tx_bytes=142842 compute=397982 transient=571368 storage=36176 FITS (left: compute 102018 transient 428632)
+three-batch-nospeed conj96 RCPT-PART Bt serve input 0: signature script 127 B, script units 1055, ComputeBudget(ComputeBudget(0))
+three-batch-nospeed conj96 RCPT-PART Bt serve input 1: signature script 51603 B, script units 25449905, ComputeBudget(ComputeBudget(2544))
+three-batch-nospeed conj96 RCPT Bt verify + receipt + change output: tx_bytes=142894 compute=398394 transient=571576 storage=76176 FITS (left: compute 101606 transient 428424)
+three-batch-nospeed conj96 RCPT Bt: the recreated slot served a second request for another target
+three-batch-nospeed conj96 RCPT Bt consume: tx_bytes=590 compute=1320 transient=2360 storage=9456 FITS (left: compute 498680 transient 997640)
+three-batch-nospeed conj96 RCPT-PART Bt consume input 0: signature script 140 B, script units 436, ComputeBudget(ComputeBudget(0))
+three-batch-nospeed conj96 RCPT-PART Bt consume input 1: signature script 109 B, script units 413, ComputeBudget(ComputeBudget(0))
+three-batch conj96 RCPT proof: 10 queries, 10 verified (full proof)
+three-batch conj96 RCPT opcodes: [("Dot", 417), ("Gather", 139), ("BitProduct", 494), ("FieldInv", 0), ("BatchInv", 0), ("Fold", 0), ("MultiVerify", 0), ("Reduce", 0)]
+three-batch conj96 RCPT verify only (published script): tx_bytes=145237 compute=292107 transient=580948 storage=52 FITS (left: compute 207893 transient 419052)
+three-batch conj96 RCPT A: script identical when built from two scrambled proofs
+three-batch conj96 RCPT A: slot script 52510 B, verifier script 52510 B, payload 92456 B, receipt script 95 B, sibling-length pushes 0 B, opcodes [("Dot", 417), ("Gather", 140), ("BitProduct", 494), ("FieldInv", 0), ("BatchInv", 0), ("Fold", 0), ("MultiVerify", 0), ("Reduce", 0)]
+three-batch conj96 RCPT A verify + receipt: tx_bytes=145412 compute=293752 transient=581648 storage=36176 FITS (left: compute 206248 transient 418352)
+three-batch conj96 RCPT-PART A serve input 0: signature script 52514 B, script units 14662876, ComputeBudget(ComputeBudget(1466))
+three-batch conj96 RCPT-PART A serve input 1: signature script 66 B, script units 100001, ComputeBudget(ComputeBudget(10))
+three-batch conj96 RCPT A verify + receipt + change output: tx_bytes=145464 compute=294164 transient=581856 storage=76176 FITS (left: compute 205836 transient 418144)
+three-batch conj96 RCPT A: the recreated slot served a second request for another target
+three-batch conj96 RCPT A consume: tx_bytes=590 compute=1320 transient=2360 storage=9456 FITS (left: compute 498680 transient 997640)
+three-batch conj96 RCPT-PART A consume input 0: signature script 140 B, script units 436, ComputeBudget(ComputeBudget(0))
+three-batch conj96 RCPT-PART A consume input 1: signature script 109 B, script units 413, ComputeBudget(ComputeBudget(0))
+three-batch conj96 RCPT At: script identical when built from two scrambled proofs
+three-batch conj96 RCPT At: slot script 51682 B, verifier script 51682 B, payload 90736 B, receipt script 95 B, sibling-length pushes 0 B, opcodes [("Dot", 417), ("Gather", 140), ("BitProduct", 494), ("FieldInv", 0), ("BatchInv", 0), ("Fold", 0), ("MultiVerify", 0), ("Reduce", 0)]
+three-batch conj96 RCPT At verify + receipt: tx_bytes=142864 compute=289804 transient=571456 storage=36176 FITS (left: compute 210196 transient 428544)
+three-batch conj96 RCPT-PART At serve input 0: signature script 51686 B, script units 14524868, ComputeBudget(ComputeBudget(1452))
+three-batch conj96 RCPT-PART At serve input 1: signature script 66 B, script units 100001, ComputeBudget(ComputeBudget(10))
+three-batch conj96 RCPT At verify + receipt + change output: tx_bytes=142916 compute=290216 transient=571664 storage=76176 FITS (left: compute 209784 transient 428336)
+three-batch conj96 RCPT At: the recreated slot served a second request for another target
+three-batch conj96 RCPT At consume: tx_bytes=590 compute=1320 transient=2360 storage=9456 FITS (left: compute 498680 transient 997640)
+three-batch conj96 RCPT-PART At consume input 0: signature script 140 B, script units 436, ComputeBudget(ComputeBudget(0))
+three-batch conj96 RCPT-PART At consume input 1: signature script 109 B, script units 413, ComputeBudget(ComputeBudget(0))
+three-batch conj96 RCPT B: script identical when built from two scrambled proofs
+three-batch conj96 RCPT B: slot script 124 B, verifier script 52428 B, payload 92456 B, receipt script 95 B, sibling-length pushes 0 B, opcodes [("Dot", 417), ("Gather", 140), ("BitProduct", 494), ("FieldInv", 0), ("BatchInv", 0), ("Fold", 0), ("MultiVerify", 0), ("Reduce", 0)]
+three-batch conj96 RCPT B verify + receipt: tx_bytes=145390 compute=292730 transient=581560 storage=36176 FITS (left: compute 207270 transient 418440)
+three-batch conj96 RCPT-PART B serve input 0: signature script 127 B, script units 1055, ComputeBudget(ComputeBudget(0))
+three-batch conj96 RCPT-PART B serve input 1: signature script 52431 B, script units 14661975, ComputeBudget(ComputeBudget(1466))
+three-batch conj96 RCPT B verify + receipt + change output: tx_bytes=145442 compute=293142 transient=581768 storage=76176 FITS (left: compute 206858 transient 418232)
+three-batch conj96 RCPT B: the recreated slot served a second request for another target
+three-batch conj96 RCPT B consume: tx_bytes=590 compute=1320 transient=2360 storage=9456 FITS (left: compute 498680 transient 997640)
+three-batch conj96 RCPT-PART B consume input 0: signature script 140 B, script units 436, ComputeBudget(ComputeBudget(0))
+three-batch conj96 RCPT-PART B consume input 1: signature script 109 B, script units 413, ComputeBudget(ComputeBudget(0))
+three-batch conj96 RCPT Bt: script identical when built from two scrambled proofs
+three-batch conj96 RCPT Bt: slot script 124 B, verifier script 51600 B, payload 90736 B, receipt script 95 B, sibling-length pushes 0 B, opcodes [("Dot", 417), ("Gather", 140), ("BitProduct", 494), ("FieldInv", 0), ("BatchInv", 0), ("Fold", 0), ("MultiVerify", 0), ("Reduce", 0)]
+three-batch conj96 RCPT Bt verify + receipt: tx_bytes=142842 compute=288782 transient=571368 storage=36176 FITS (left: compute 211218 transient 428632)
+three-batch conj96 RCPT-PART Bt serve input 0: signature script 127 B, script units 1055, ComputeBudget(ComputeBudget(0))
+three-batch conj96 RCPT-PART Bt serve input 1: signature script 51603 B, script units 14523967, ComputeBudget(ComputeBudget(1452))
+three-batch conj96 RCPT Bt verify + receipt + change output: tx_bytes=142894 compute=289194 transient=571576 storage=76176 FITS (left: compute 210806 transient 428424)
+three-batch conj96 RCPT Bt: the recreated slot served a second request for another target
+three-batch conj96 RCPT Bt consume: tx_bytes=590 compute=1320 transient=2360 storage=9456 FITS (left: compute 498680 transient 997640)
+three-batch conj96 RCPT-PART Bt consume input 0: signature script 140 B, script units 436, ComputeBudget(ComputeBudget(0))
+three-batch conj96 RCPT-PART Bt consume input 1: signature script 109 B, script units 413, ComputeBudget(ComputeBudget(0))
+three-batch proven96 RCPT proof: 17 queries, 17 verified (full proof)
+three-batch proven96 RCPT opcodes: [("Dot", 641), ("Gather", 195), ("BitProduct", 823), ("FieldInv", 0), ("BatchInv", 0), ("Fold", 0), ("MultiVerify", 0), ("Reduce", 0)]
+three-batch proven96 RCPT verify only (published script): tx_bytes=224173 compute=441343 transient=896692 storage=52 FITS (left: compute 58657 transient 103308)
+three-batch proven96 RCPT A: script identical when built from two scrambled proofs
+three-batch proven96 RCPT A: slot script 72339 B, verifier script 72339 B, payload 151556 B, receipt script 95 B, sibling-length pushes 0 B, opcodes [("Dot", 641), ("Gather", 196), ("BitProduct", 823), ("FieldInv", 0), ("BatchInv", 0), ("Fold", 0), ("MultiVerify", 0), ("Reduce", 0)]
+three-batch proven96 RCPT A verify + receipt: tx_bytes=224343 compute=442883 transient=897372 storage=36176 FITS (left: compute 57117 transient 102628)
+three-batch proven96 RCPT-PART A serve input 0: signature script 72345 B, script units 21684698, ComputeBudget(ComputeBudget(2168))
+three-batch proven96 RCPT-PART A serve input 1: signature script 66 B, script units 100001, ComputeBudget(ComputeBudget(10))
+three-batch proven96 RCPT A verify + receipt + change output: tx_bytes=224395 compute=443295 transient=897580 storage=76176 FITS (left: compute 56705 transient 102420)
+three-batch proven96 RCPT A: the recreated slot served a second request for another target
+three-batch proven96 RCPT A consume: tx_bytes=590 compute=1320 transient=2360 storage=9456 FITS (left: compute 498680 transient 997640)
+three-batch proven96 RCPT-PART A consume input 0: signature script 140 B, script units 436, ComputeBudget(ComputeBudget(0))
+three-batch proven96 RCPT-PART A consume input 1: signature script 109 B, script units 413, ComputeBudget(ComputeBudget(0))
+three-batch proven96 RCPT At: script identical when built from two scrambled proofs
+three-batch proven96 RCPT At: slot script 71564 B, verifier script 71564 B, payload 149808 B, receipt script 95 B, sibling-length pushes 0 B, opcodes [("Dot", 641), ("Gather", 196), ("BitProduct", 823), ("FieldInv", 0), ("BatchInv", 0), ("Fold", 0), ("MultiVerify", 0), ("Reduce", 0)]
+three-batch proven96 RCPT At verify + receipt: tx_bytes=221820 compute=438960 transient=887280 storage=36176 FITS (left: compute 61040 transient 112720)
+three-batch proven96 RCPT-PART At serve input 0: signature script 71570 B, script units 21545696, ComputeBudget(ComputeBudget(2154))
+three-batch proven96 RCPT-PART At serve input 1: signature script 66 B, script units 100001, ComputeBudget(ComputeBudget(10))
+three-batch proven96 RCPT At verify + receipt + change output: tx_bytes=221872 compute=439372 transient=887488 storage=76176 FITS (left: compute 60628 transient 112512)
+three-batch proven96 RCPT At: the recreated slot served a second request for another target
+three-batch proven96 RCPT At consume: tx_bytes=590 compute=1320 transient=2360 storage=9456 FITS (left: compute 498680 transient 997640)
+three-batch proven96 RCPT-PART At consume input 0: signature script 140 B, script units 436, ComputeBudget(ComputeBudget(0))
+three-batch proven96 RCPT-PART At consume input 1: signature script 109 B, script units 413, ComputeBudget(ComputeBudget(0))
+three-batch proven96 RCPT B: script identical when built from two scrambled proofs
+three-batch proven96 RCPT B: slot script 124 B, verifier script 72257 B, payload 151556 B, receipt script 95 B, sibling-length pushes 0 B, opcodes [("Dot", 641), ("Gather", 196), ("BitProduct", 823), ("FieldInv", 0), ("BatchInv", 0), ("Fold", 0), ("MultiVerify", 0), ("Reduce", 0)]
+three-batch proven96 RCPT B verify + receipt: tx_bytes=224321 compute=441861 transient=897284 storage=36176 FITS (left: compute 58139 transient 102716)
+three-batch proven96 RCPT-PART B serve input 0: signature script 127 B, script units 1055, ComputeBudget(ComputeBudget(0))
+three-batch proven96 RCPT-PART B serve input 1: signature script 72262 B, script units 21683797, ComputeBudget(ComputeBudget(2168))
+three-batch proven96 RCPT B verify + receipt + change output: tx_bytes=224373 compute=442273 transient=897492 storage=76176 FITS (left: compute 57727 transient 102508)
+three-batch proven96 RCPT B: the recreated slot served a second request for another target
+three-batch proven96 RCPT B consume: tx_bytes=590 compute=1320 transient=2360 storage=9456 FITS (left: compute 498680 transient 997640)
+three-batch proven96 RCPT-PART B consume input 0: signature script 140 B, script units 436, ComputeBudget(ComputeBudget(0))
+three-batch proven96 RCPT-PART B consume input 1: signature script 109 B, script units 413, ComputeBudget(ComputeBudget(0))
+three-batch proven96 RCPT Bt: script identical when built from two scrambled proofs
+three-batch proven96 RCPT Bt: slot script 124 B, verifier script 71482 B, payload 149808 B, receipt script 95 B, sibling-length pushes 0 B, opcodes [("Dot", 641), ("Gather", 196), ("BitProduct", 823), ("FieldInv", 0), ("BatchInv", 0), ("Fold", 0), ("MultiVerify", 0), ("Reduce", 0)]
+three-batch proven96 RCPT Bt verify + receipt: tx_bytes=221798 compute=437938 transient=887192 storage=36176 FITS (left: compute 62062 transient 112808)
+three-batch proven96 RCPT-PART Bt serve input 0: signature script 127 B, script units 1055, ComputeBudget(ComputeBudget(0))
+three-batch proven96 RCPT-PART Bt serve input 1: signature script 71487 B, script units 21544795, ComputeBudget(ComputeBudget(2154))
+three-batch proven96 RCPT Bt verify + receipt + change output: tx_bytes=221850 compute=438350 transient=887400 storage=76176 FITS (left: compute 61650 transient 112600)
+three-batch proven96 RCPT Bt: the recreated slot served a second request for another target
+three-batch proven96 RCPT Bt consume: tx_bytes=590 compute=1320 transient=2360 storage=9456 FITS (left: compute 498680 transient 997640)
+three-batch proven96 RCPT-PART Bt consume input 0: signature script 140 B, script units 436, ComputeBudget(ComputeBudget(0))
+three-batch proven96 RCPT-PART Bt consume input 1: signature script 109 B, script units 413, ComputeBudget(ComputeBudget(0))
+four proven110 RCPT proof: 23 queries, 23 verified (full proof)
+four proven110 RCPT opcodes: [("Dot", 715), ("Gather", 100), ("BitProduct", 197), ("FieldInv", 0), ("BatchInv", 47), ("Fold", 0), ("MultiVerify", 0), ("Reduce", 0)]
+four proven110 RCPT verify only (published script): tx_bytes=249932 compute=470702 transient=999728 storage=52 FITS (left: compute 29298 transient 272)
+four proven110 RCPT A: script identical when built from two scrambled proofs
+four proven110 RCPT A: slot script 60918 B, verifier script 60918 B, payload 188752 B, receipt script 95 B, sibling-length pushes 0 B, opcodes [("Dot", 715), ("Gather", 101), ("BitProduct", 197), ("FieldInv", 0), ("BatchInv", 47), ("Fold", 0), ("MultiVerify", 0), ("Reduce", 0)]
+four proven110 RCPT A verify + receipt: tx_bytes=250116 compute=472356 transient=1000464 storage=36176 OVER transient by 464
+four proven110 RCPT-PART A serve input 0: signature script 60922 B, script units 22052504, ComputeBudget(ComputeBudget(2205))
+four proven110 RCPT-PART A serve input 1: signature script 66 B, script units 100001, ComputeBudget(ComputeBudget(10))
+four proven110 RCPT A verify + receipt + change output: tx_bytes=250168 compute=472768 transient=1000672 storage=76176 OVER transient by 672
+four proven110 RCPT A: the recreated slot served a second request for another target
+four proven110 RCPT A consume: tx_bytes=590 compute=1320 transient=2360 storage=9456 FITS (left: compute 498680 transient 997640)
+four proven110 RCPT-PART A consume input 0: signature script 140 B, script units 436, ComputeBudget(ComputeBudget(0))
+four proven110 RCPT-PART A consume input 1: signature script 109 B, script units 413, ComputeBudget(ComputeBudget(0))
+four proven110 RCPT At: script identical when built from two scrambled proofs
+four proven110 RCPT At: slot script 60291 B, verifier script 60291 B, payload 187076 B, receipt script 95 B, sibling-length pushes 0 B, opcodes [("Dot", 715), ("Gather", 101), ("BitProduct", 197), ("FieldInv", 0), ("BatchInv", 47), ("Fold", 0), ("MultiVerify", 0), ("Reduce", 0)]
+four proven110 RCPT At verify + receipt: tx_bytes=247813 compute=468753 transient=991252 storage=36176 FITS (left: compute 31247 transient 8748)
+four proven110 RCPT-PART At serve input 0: signature script 60295 B, script units 21927874, ComputeBudget(ComputeBudget(2192))
+four proven110 RCPT-PART At serve input 1: signature script 66 B, script units 100001, ComputeBudget(ComputeBudget(10))
+four proven110 RCPT At verify + receipt + change output: tx_bytes=247865 compute=469165 transient=991460 storage=76176 FITS (left: compute 30835 transient 8540)
+four proven110 RCPT At: the recreated slot served a second request for another target
+four proven110 RCPT At consume: tx_bytes=590 compute=1320 transient=2360 storage=9456 FITS (left: compute 498680 transient 997640)
+four proven110 RCPT-PART At consume input 0: signature script 140 B, script units 436, ComputeBudget(ComputeBudget(0))
+four proven110 RCPT-PART At consume input 1: signature script 109 B, script units 413, ComputeBudget(ComputeBudget(0))
+four proven110 RCPT B: script identical when built from two scrambled proofs
+four proven110 RCPT B: slot script 124 B, verifier script 60836 B, payload 188752 B, receipt script 95 B, sibling-length pushes 0 B, opcodes [("Dot", 715), ("Gather", 101), ("BitProduct", 197), ("FieldInv", 0), ("BatchInv", 47), ("Fold", 0), ("MultiVerify", 0), ("Reduce", 0)]
+four proven110 RCPT B verify + receipt: tx_bytes=250094 compute=471334 transient=1000376 storage=36176 OVER transient by 376
+four proven110 RCPT-PART B serve input 0: signature script 127 B, script units 1055, ComputeBudget(ComputeBudget(0))
+four proven110 RCPT-PART B serve input 1: signature script 60839 B, script units 22051603, ComputeBudget(ComputeBudget(2205))
+four proven110 RCPT B verify + receipt + change output: tx_bytes=250146 compute=471746 transient=1000584 storage=76176 OVER transient by 584
+four proven110 RCPT B: the recreated slot served a second request for another target
+four proven110 RCPT B consume: tx_bytes=590 compute=1320 transient=2360 storage=9456 FITS (left: compute 498680 transient 997640)
+four proven110 RCPT-PART B consume input 0: signature script 140 B, script units 436, ComputeBudget(ComputeBudget(0))
+four proven110 RCPT-PART B consume input 1: signature script 109 B, script units 413, ComputeBudget(ComputeBudget(0))
+four proven110 RCPT Bt: script identical when built from two scrambled proofs
+four proven110 RCPT Bt: slot script 124 B, verifier script 60209 B, payload 187076 B, receipt script 95 B, sibling-length pushes 0 B, opcodes [("Dot", 715), ("Gather", 101), ("BitProduct", 197), ("FieldInv", 0), ("BatchInv", 47), ("Fold", 0), ("MultiVerify", 0), ("Reduce", 0)]
+four proven110 RCPT Bt verify + receipt: tx_bytes=247791 compute=467731 transient=991164 storage=36176 FITS (left: compute 32269 transient 8836)
+four proven110 RCPT-PART Bt serve input 0: signature script 127 B, script units 1055, ComputeBudget(ComputeBudget(0))
+four proven110 RCPT-PART Bt serve input 1: signature script 60212 B, script units 21926973, ComputeBudget(ComputeBudget(2192))
+four proven110 RCPT Bt verify + receipt + change output: tx_bytes=247843 compute=468143 transient=991372 storage=76176 FITS (left: compute 31857 transient 8628)
+four proven110 RCPT Bt: the recreated slot served a second request for another target
+four proven110 RCPT Bt consume: tx_bytes=590 compute=1320 transient=2360 storage=9456 FITS (left: compute 498680 transient 997640)
+four proven110 RCPT-PART Bt consume input 0: signature script 140 B, script units 436, ComputeBudget(ComputeBudget(0))
+four proven110 RCPT-PART Bt consume input 1: signature script 109 B, script units 413, ComputeBudget(ComputeBudget(0))
+six proven128 RCPT proof: 24 queries, 24 verified (full proof)
+six proven128 RCPT opcodes: [("Dot", 648), ("Gather", 56), ("BitProduct", 158), ("FieldInv", 0), ("BatchInv", 49), ("Fold", 120), ("MultiVerify", 9), ("Reduce", 0)]
+six proven128 RCPT verify only (published script): tx_bytes=245443 compute=486113 transient=981772 storage=52 FITS (left: compute 13887 transient 18228)
+six proven128 RCPT A: script identical when built from two scrambled proofs
+six proven128 RCPT A: slot script 47052 B, verifier script 47052 B, payload 197928 B, receipt script 95 B, sibling-length pushes 27 B, opcodes [("Dot", 648), ("Gather", 57), ("BitProduct", 158), ("FieldInv", 0), ("BatchInv", 49), ("Fold", 120), ("MultiVerify", 9), ("Reduce", 0)]
+six proven128 RCPT A verify + receipt: tx_bytes=245453 compute=487493 transient=981812 storage=36176 FITS (left: compute 12507 transient 18188)
+six proven128 RCPT-PART A serve input 0: signature script 47083 B, script units 24037966, ComputeBudget(ComputeBudget(2403))
+six proven128 RCPT-PART A serve input 1: signature script 66 B, script units 100001, ComputeBudget(ComputeBudget(10))
+six proven128 RCPT A verify + receipt + change output: tx_bytes=245505 compute=487905 transient=982020 storage=76176 FITS (left: compute 12095 transient 17980)
+six proven128 RCPT A: the recreated slot served a second request for another target
+six proven128 RCPT A consume: tx_bytes=590 compute=1320 transient=2360 storage=9456 FITS (left: compute 498680 transient 997640)
+six proven128 RCPT-PART A consume input 0: signature script 140 B, script units 436, ComputeBudget(ComputeBudget(0))
+six proven128 RCPT-PART A consume input 1: signature script 109 B, script units 413, ComputeBudget(ComputeBudget(0))
+six proven128 RCPT At: script identical when built from two scrambled proofs
+six proven128 RCPT At: slot script 46360 B, verifier script 46360 B, payload 195576 B, receipt script 95 B, sibling-length pushes 27 B, opcodes [("Dot", 648), ("Gather", 57), ("BitProduct", 158), ("FieldInv", 0), ("BatchInv", 49), ("Fold", 120), ("MultiVerify", 9), ("Reduce", 0)]
+six proven128 RCPT At verify + receipt: tx_bytes=242409 compute=482749 transient=969636 storage=36176 FITS (left: compute 17251 transient 30364)
+six proven128 RCPT-PART At serve input 0: signature script 46391 B, script units 23865382, ComputeBudget(ComputeBudget(2386))
+six proven128 RCPT-PART At serve input 1: signature script 66 B, script units 100001, ComputeBudget(ComputeBudget(10))
+six proven128 RCPT At verify + receipt + change output: tx_bytes=242461 compute=483161 transient=969844 storage=76176 FITS (left: compute 16839 transient 30156)
+six proven128 RCPT At: the recreated slot served a second request for another target
+six proven128 RCPT At consume: tx_bytes=590 compute=1320 transient=2360 storage=9456 FITS (left: compute 498680 transient 997640)
+six proven128 RCPT-PART At consume input 0: signature script 140 B, script units 436, ComputeBudget(ComputeBudget(0))
+six proven128 RCPT-PART At consume input 1: signature script 109 B, script units 413, ComputeBudget(ComputeBudget(0))
+six proven128 RCPT B: script identical when built from two scrambled proofs
+six proven128 RCPT B: slot script 124 B, verifier script 46970 B, payload 197928 B, receipt script 95 B, sibling-length pushes 27 B, opcodes [("Dot", 648), ("Gather", 57), ("BitProduct", 158), ("FieldInv", 0), ("BatchInv", 49), ("Fold", 120), ("MultiVerify", 9), ("Reduce", 0)]
+six proven128 RCPT B verify + receipt: tx_bytes=245431 compute=486471 transient=981724 storage=36176 FITS (left: compute 13529 transient 18276)
+six proven128 RCPT-PART B serve input 0: signature script 127 B, script units 1055, ComputeBudget(ComputeBudget(0))
+six proven128 RCPT-PART B serve input 1: signature script 47000 B, script units 24037065, ComputeBudget(ComputeBudget(2403))
+six proven128 RCPT B verify + receipt + change output: tx_bytes=245483 compute=486883 transient=981932 storage=76176 FITS (left: compute 13117 transient 18068)
+six proven128 RCPT B: the recreated slot served a second request for another target
+six proven128 RCPT B consume: tx_bytes=590 compute=1320 transient=2360 storage=9456 FITS (left: compute 498680 transient 997640)
+six proven128 RCPT-PART B consume input 0: signature script 140 B, script units 436, ComputeBudget(ComputeBudget(0))
+six proven128 RCPT-PART B consume input 1: signature script 109 B, script units 413, ComputeBudget(ComputeBudget(0))
+six proven128 RCPT Bt: script identical when built from two scrambled proofs
+six proven128 RCPT Bt: slot script 124 B, verifier script 46278 B, payload 195576 B, receipt script 95 B, sibling-length pushes 27 B, opcodes [("Dot", 648), ("Gather", 57), ("BitProduct", 158), ("FieldInv", 0), ("BatchInv", 49), ("Fold", 120), ("MultiVerify", 9), ("Reduce", 0)]
+six proven128 RCPT Bt verify + receipt: tx_bytes=242387 compute=481727 transient=969548 storage=36176 FITS (left: compute 18273 transient 30452)
+six proven128 RCPT-PART Bt serve input 0: signature script 127 B, script units 1055, ComputeBudget(ComputeBudget(0))
+six proven128 RCPT-PART Bt serve input 1: signature script 46308 B, script units 23864481, ComputeBudget(ComputeBudget(2386))
+six proven128 RCPT Bt verify + receipt + change output: tx_bytes=242439 compute=482139 transient=969756 storage=76176 FITS (left: compute 17861 transient 30244)
+six proven128 RCPT Bt: the recreated slot served a second request for another target
+six proven128 RCPT Bt consume: tx_bytes=590 compute=1320 transient=2360 storage=9456 FITS (left: compute 498680 transient 997640)
+six proven128 RCPT-PART Bt consume input 0: signature script 140 B, script units 436, ComputeBudget(ComputeBudget(0))
+six proven128 RCPT-PART Bt consume input 1: signature script 109 B, script units 413, ComputeBudget(ComputeBudget(0))
+seven proven128 RCPT proof: 24 queries, 24 verified (full proof)
+seven proven128 RCPT opcodes: [("Dot", 648), ("Gather", 56), ("BitProduct", 158), ("FieldInv", 0), ("BatchInv", 49), ("Fold", 120), ("MultiVerify", 9), ("Reduce", 38)]
+seven proven128 RCPT verify only (published script): tx_bytes=240704 compute=482774 transient=962816 storage=52 FITS (left: compute 17226 transient 37184)
+seven proven128 RCPT A: script identical when built from two scrambled proofs
+seven proven128 RCPT A: slot script 42313 B, verifier script 42313 B, payload 197928 B, receipt script 95 B, sibling-length pushes 27 B, opcodes [("Dot", 648), ("Gather", 57), ("BitProduct", 158), ("FieldInv", 0), ("BatchInv", 49), ("Fold", 120), ("MultiVerify", 9), ("Reduce", 38)]
+seven proven128 RCPT A verify + receipt: tx_bytes=240714 compute=484154 transient=962856 storage=36176 FITS (left: compute 15846 transient 37144)
+seven proven128 RCPT-PART A serve input 0: signature script 42344 B, script units 24173855, ComputeBudget(ComputeBudget(2417))
+seven proven128 RCPT-PART A serve input 1: signature script 66 B, script units 100001, ComputeBudget(ComputeBudget(10))
+seven proven128 RCPT A verify + receipt + change output: tx_bytes=240766 compute=484566 transient=963064 storage=76176 FITS (left: compute 15434 transient 36936)
+seven proven128 RCPT A: the recreated slot served a second request for another target
+seven proven128 RCPT A consume: tx_bytes=590 compute=1320 transient=2360 storage=9456 FITS (left: compute 498680 transient 997640)
+seven proven128 RCPT-PART A consume input 0: signature script 140 B, script units 436, ComputeBudget(ComputeBudget(0))
+seven proven128 RCPT-PART A consume input 1: signature script 109 B, script units 413, ComputeBudget(ComputeBudget(0))
+seven proven128 RCPT At: script identical when built from two scrambled proofs
+seven proven128 RCPT At: slot script 41621 B, verifier script 41621 B, payload 195576 B, receipt script 95 B, sibling-length pushes 27 B, opcodes [("Dot", 648), ("Gather", 57), ("BitProduct", 158), ("FieldInv", 0), ("BatchInv", 49), ("Fold", 120), ("MultiVerify", 9), ("Reduce", 38)]
+seven proven128 RCPT At verify + receipt: tx_bytes=237670 compute=479410 transient=950680 storage=36176 FITS (left: compute 20590 transient 49320)
+seven proven128 RCPT-PART At serve input 0: signature script 41652 B, script units 24001271, ComputeBudget(ComputeBudget(2400))
+seven proven128 RCPT-PART At serve input 1: signature script 66 B, script units 100001, ComputeBudget(ComputeBudget(10))
+seven proven128 RCPT At verify + receipt + change output: tx_bytes=237722 compute=479822 transient=950888 storage=76176 FITS (left: compute 20178 transient 49112)
+seven proven128 RCPT At: the recreated slot served a second request for another target
+seven proven128 RCPT At consume: tx_bytes=590 compute=1320 transient=2360 storage=9456 FITS (left: compute 498680 transient 997640)
+seven proven128 RCPT-PART At consume input 0: signature script 140 B, script units 436, ComputeBudget(ComputeBudget(0))
+seven proven128 RCPT-PART At consume input 1: signature script 109 B, script units 413, ComputeBudget(ComputeBudget(0))
+seven proven128 RCPT B: script identical when built from two scrambled proofs
+seven proven128 RCPT B: slot script 124 B, verifier script 42231 B, payload 197928 B, receipt script 95 B, sibling-length pushes 27 B, opcodes [("Dot", 648), ("Gather", 57), ("BitProduct", 158), ("FieldInv", 0), ("BatchInv", 49), ("Fold", 120), ("MultiVerify", 9), ("Reduce", 38)]
+seven proven128 RCPT B verify + receipt: tx_bytes=240692 compute=483132 transient=962768 storage=36176 FITS (left: compute 16868 transient 37232)
+seven proven128 RCPT-PART B serve input 0: signature script 127 B, script units 1055, ComputeBudget(ComputeBudget(0))
+seven proven128 RCPT-PART B serve input 1: signature script 42261 B, script units 24172954, ComputeBudget(ComputeBudget(2417))
+seven proven128 RCPT B verify + receipt + change output: tx_bytes=240744 compute=483544 transient=962976 storage=76176 FITS (left: compute 16456 transient 37024)
+seven proven128 RCPT B: the recreated slot served a second request for another target
+seven proven128 RCPT B consume: tx_bytes=590 compute=1320 transient=2360 storage=9456 FITS (left: compute 498680 transient 997640)
+seven proven128 RCPT-PART B consume input 0: signature script 140 B, script units 436, ComputeBudget(ComputeBudget(0))
+seven proven128 RCPT-PART B consume input 1: signature script 109 B, script units 413, ComputeBudget(ComputeBudget(0))
+seven proven128 RCPT Bt: script identical when built from two scrambled proofs
+seven proven128 RCPT Bt: slot script 124 B, verifier script 41539 B, payload 195576 B, receipt script 95 B, sibling-length pushes 27 B, opcodes [("Dot", 648), ("Gather", 57), ("BitProduct", 158), ("FieldInv", 0), ("BatchInv", 49), ("Fold", 120), ("MultiVerify", 9), ("Reduce", 38)]
+seven proven128 RCPT Bt verify + receipt: tx_bytes=237648 compute=478388 transient=950592 storage=36176 FITS (left: compute 21612 transient 49408)
+seven proven128 RCPT-PART Bt serve input 0: signature script 127 B, script units 1055, ComputeBudget(ComputeBudget(0))
+seven proven128 RCPT-PART Bt serve input 1: signature script 41569 B, script units 24000370, ComputeBudget(ComputeBudget(2400))
+seven proven128 RCPT Bt verify + receipt + change output: tx_bytes=237700 compute=478800 transient=950800 storage=76176 FITS (left: compute 21200 transient 49200)
+seven proven128 RCPT Bt: the recreated slot served a second request for another target
+seven proven128 RCPT Bt consume: tx_bytes=590 compute=1320 transient=2360 storage=9456 FITS (left: compute 498680 transient 997640)
+seven proven128 RCPT-PART Bt consume input 0: signature script 140 B, script units 436, ComputeBudget(ComputeBudget(0))
+seven proven128 RCPT-PART Bt consume input 1: signature script 109 B, script units 413, ComputeBudget(ComputeBudget(0))

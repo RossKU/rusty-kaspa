@@ -1,0 +1,55 @@
+// One-transaction form of michaelsutton/kaspa-stwo-covenant-poc examples/zk_dispatch/service.ag:
+// Setup, Query, Done and Join fall away, the slot issues the receipt itself.
+import "./claim.ag" as claim;
+
+state SlotState {
+    int version;
+    byte[32] preprocessed_root;
+    p2sh verifier_hash;
+}
+
+state ReceiptState {
+    int version;
+    cov_id target;
+    byte[32] preprocessed_root;
+    byte[32] output_digest;
+}
+
+actor Slot owns SlotState {
+    // Payload: output digest (32) | target covenant id (32) | proof.
+    entry serve_request() emits { slot: Slot, receipt: Receipt, } {
+        // The Stwo verifier is a raw script in input 1. It checks the proof in the payload.
+        p2sh_input verifier = bind_input(verifier_hash, 1);
+        byte[32] output_digest = byte[32](OpTxPayloadSubstr(0, 32));
+        cov_id target = cov_id(byte[32](OpTxPayloadSubstr(32, 64)));
+        require(target != self.cov_id);
+        require(OpCovOutputCount(self.cov_id) == 2);
+        require(slot.value == self.value);
+        unrestricted(receipt.value);
+        ReceiptState issued = {
+            version: version,
+            target: target,
+            preprocessed_root: preprocessed_root,
+            output_digest: output_digest,
+        };
+        become { slot <- self, receipt <- Receipt(issued), };
+    }
+}
+
+fn checked_claim(byte[5] profile, byte[32] digest, byte[32] certified) -> bool {
+    require(byte[](profile) == byte[]("cairo"));
+    require(digest == certified);
+    return true;
+}
+
+actor Receipt owns ReceiptState implements claim::CairoOutput {
+    entry verify() emits none {
+        require(target.co_spent());
+        serve claim::CairoOutput::verify as |profile, digest| => checked_claim(profile, digest, output_digest);
+    }
+}
+
+app ZkService {
+    actor Slot;
+    actor Receipt;
+}

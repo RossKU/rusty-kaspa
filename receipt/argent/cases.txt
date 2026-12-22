@@ -1,0 +1,6 @@
+three-batch-nospeed|conj96|10|STWO_OPS3=1 STWO_OPS3_INV=batch STWO_NO_WORD_KERNELS=1
+three-batch|conj96|10|STWO_OPS3=1 STWO_OPS3_INV=batch
+three-batch|proven96|17|STWO_OPS3=1 STWO_OPS3_INV=batch
+four|proven110|23|STWO_ABL=fold,merkle,reduce
+six|proven128|24|STWO_ABL=reduce
+seven|proven128|24|STWO_ABL=

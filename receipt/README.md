@@ -16,6 +16,8 @@ receipt/nodes.sh a b c d e6 e7     # two kaspad nodes in a private simnet, Linux
 
 `TOOLCHAIN=+<toolchain>` selects a toolchain and `CARGO_FLAGS` adds cargo flags. Logs go to `receipt/out/`.
 
+`receipt/argent.sh` runs the version with the slot, receipt and application compiled from Argent: see [argent/](argent/).
+
 ## Cases
 
 `cases.txt` lists the script-engine cases: name, proof, queries and generator switches. "three" is Dot, Gather and BitProduct; "four" adds BatchInv; "six" adds Fold and MerkleMultiVerify; "seven" adds Reduce. "inv" uses `OpFieldInv`; "batch" and "element" take one witness inverse per batch or per element.
@@ -38,6 +40,7 @@ a, b and c take one witness inverse per batch.
 | `proofs/` | the real proofs: 96 conjectured bits (10 queries), and 96.3 (17), 110.5 (23) and 128.1 (24) proven bits |
 | `results/engine.txt` | masses and every refusal, script engine. Layouts: A one input, At the same with a trimmed payload, Bt trimmed with the verifier in a second input |
 | `results/nodes_*.txt` | the runs on two nodes |
+| `argent/` | the service compiled from Argent: sources, generated Silverscript, results |
 | `../crypto/txscript/tests/stwo_cairo_verifier.rs` | script generator, `receipt_measure` |
 | `../testing/integration/tests/receipt_node.rs` | node driver |
 
@@ -45,4 +48,4 @@ In `results/engine.txt` the cases have the names of the generator settings: `3op
 
 ## Limits
 
-The scripts are written by hand, with a 43-byte statement. Every request reuses the case's one proof. The node runs have no competing traffic, and simnet does not check proof of work.
+Outside `argent/` the scripts are written by hand, with a 43-byte statement. Every request reuses the case's one proof. The node runs have no competing traffic, and simnet does not check proof of work.

@@ -1155,6 +1155,8 @@ pub struct Svc {
     pub scramble: bool,
     /// The 71-byte statement of the current upstream branch instead of the 43-byte one.
     pub long_statement: bool,
+    /// Like the one-input layout, but the slot logic comes from elsewhere: the verifier leaves the items below it alone.
+    pub open_end: bool,
 }
 
 #[derive(Clone, Default)]
@@ -3546,7 +3548,7 @@ fn vector_onetx(v: &VecCtx) -> (Built, Vec<(String, usize)>) {
         g.mark("covenant logic start");
         if s.companion {
             g.num(1);
-        } else {
+        } else if !s.open_end {
             slot_checks(&mut g, s.long_statement);
         }
     } else {
@@ -6206,6 +6208,18 @@ fn show(what: &str, m: &Mass) {
     );
 }
 
+/// Signature script size, script units and compute budget of every input.
+fn parts(layout: &str, what: &str, tx: &Transaction, o: &Outcome) {
+    for (i, (input, r)) in tx.inputs.iter().zip(&o.inputs).enumerate() {
+        println!(
+            "RCPT-PART {layout} {what} input {i}: signature script {} B, script units {}, {:?}",
+            input.signature_script.len(),
+            r.as_ref().unwrap(),
+            input.compute_commit
+        );
+    }
+}
+
 fn scrambled(pf: &Proof, seed: u64) -> Proof {
     fn walk(v: &mut Value, next: &mut impl FnMut() -> u32) {
         match v {
@@ -6280,7 +6294,7 @@ fn receipt_measure() {
 
 fn receipt_layout(pf: &Proof, k: usize, layout: &str, long: bool, digest: &[u8]) {
     let companion = layout.starts_with('B');
-    let svc = Svc { target: [0; 32], trim: layout.ends_with('t'), companion, scramble: false, long_statement: long };
+    let svc = Svc { target: [0; 32], trim: layout.ends_with('t'), companion, long_statement: long, ..Default::default() };
     let opts = |svc| Opts { vector: true, onetx: vec![k], svc: Some(svc), ..Default::default() };
     let b = build_opts(pf, &opts(svc));
     let built = &b.onetx[0].1;
@@ -6365,6 +6379,7 @@ fn receipt_layout(pf: &Proof, k: usize, layout: &str, long: bool, digest: &[u8])
     );
     w.within_budgets(&tx);
     show(&format!("{layout} verify + receipt"), &o.mass);
+    parts(layout, "serve", &tx, &o);
     assert!(tx.inputs.iter().all(|i| i.signature_script.len() <= MAINNET_PARAMS.max_signature_script_len));
     {
         let mut out = good();
@@ -6402,6 +6417,7 @@ fn receipt_layout(pf: &Proof, k: usize, layout: &str, long: bool, digest: &[u8])
     assert!(o.inputs.iter().all(|r| r.is_ok()), "{:?}", o.inputs);
     after.within_budgets(&c);
     show(&format!("{layout} consume"), &o.mass);
+    parts(layout, "consume", &c, &o);
     if std::env::var("RCPT_NEG").is_ok_and(|v| v == "0") {
         return;
     }
@@ -6607,7 +6623,7 @@ pub mod node_kit {
             let pf = load_proof();
             assert_eq!(pf.c("n_queries") as usize, k, "full proof only");
             let digest = hv(&pf.j["statement"]["output_digest"]);
-            let svc = Svc { target: [0; 32], trim, companion: false, scramble: false, long_statement: false };
+            let svc = Svc { target: [0; 32], trim, ..Default::default() };
             let b = build_opts(&pf, &Opts { vector: true, onetx: vec![k], svc: Some(svc), ..Default::default() });
             let built = &b.onetx[0].1;
             println!("RN opcodes {:?}", opcode_count(&built.redeem));
@@ -6739,3 +6755,6 @@ pub mod node_kit {
         }
     }
 }
+
+#[path = "argent_receipt/mod.rs"]
+mod argent_receipt;

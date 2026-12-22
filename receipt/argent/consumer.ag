@@ -1,0 +1,41 @@
+// OutputLog is examples/zk_dispatch/consumer.ag unchanged. Expecting pins the digest in its state, as the
+// hand-written application pins it in its script.
+import "./claim.ag" as claim;
+
+state OutputLogState {
+    cov_id zk_service;
+    byte[32] output_digest;
+}
+
+actor OutputLog owns OutputLogState {
+    entry record(byte[32] digest) emits next: OutputLog {
+        require(OpCovInputCount(zk_service) == 1);
+        require(claim::CairoOutput::verify(zk_service, "cairo", digest));
+        require(next.value == self.value);
+        OutputLogState logged = {
+            zk_service: zk_service,
+            output_digest: digest,
+        };
+        become next <- OutputLog(logged);
+    }
+}
+
+state ExpectingState {
+    int tag;
+    cov_id zk_service;
+    byte[32] output_digest;
+}
+
+actor Expecting owns ExpectingState {
+    entry claim() emits next: Expecting {
+        require(OpCovInputCount(zk_service) == 1);
+        require(claim::CairoOutput::verify(zk_service, "cairo", output_digest));
+        require(next.value == self.value);
+        become next <- self;
+    }
+}
+
+app ExampleApp {
+    actor OutputLog;
+    actor Expecting;
+}

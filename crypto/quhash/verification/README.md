@@ -31,6 +31,8 @@ Rows marked * end in "or here is an explicit hash collision".
   them as circular, and the code never reads them.
 - Rust and Lean print the same results on generated valid and invalid data: 4,804 lines for queue, hashes and decoder, 2,796 for the
   stores, 17,890 for `net_events` and the import.
+- `mutate.py` puts 49 single errors into the definitions: 48 make a proof fail, 47 change the printed results. The one that escapes both
+  only prefetches more than needed and changes no answer.
 
 ## Assumed
 

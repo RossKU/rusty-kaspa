@@ -1,0 +1,455 @@
+diff --git a/consensus/src/consensus/quhash_import.rs b/consensus/src/consensus/quhash_import.rs
+index fbd8edf..56bedc7 100644
+--- a/consensus/src/consensus/quhash_import.rs
++++ b/consensus/src/consensus/quhash_import.rs
+@@ -4,6 +4,8 @@
+ 
+ #[cfg(test)]
+ mod tests;
++#[cfg(test)]
++mod trace;
+ 
+ use super::{Consensus, storage::ConsensusStorage};
+ use crate::{
+diff --git a/consensus/src/consensus/quhash_import/tests.rs b/consensus/src/consensus/quhash_import/tests.rs
+index 6f31ba4..68fadea 100644
+--- a/consensus/src/consensus/quhash_import/tests.rs
++++ b/consensus/src/consensus/quhash_import/tests.rs
+@@ -47,7 +47,7 @@ fn frame_bytes(frame: &Frame) -> Vec<u8> {
+     [encode_link(frame).as_slice(), frame.event_bytes()].concat()
+ }
+ 
+-fn import_point(cursor: &Cursor) -> (TestConsensus, Hash) {
++pub(super) fn import_point(cursor: &Cursor) -> (TestConsensus, Hash) {
+     let config = ConfigBuilder::new(TESTNET14_PARAMS).build();
+     let consensus = TestConsensus::new(&config);
+     let genesis = config.genesis.hash;
+diff --git a/consensus/src/consensus/quhash_import/trace.rs b/consensus/src/consensus/quhash_import/trace.rs
+new file mode 100644
+index 0000000..c19bfa9
+--- /dev/null
++++ b/consensus/src/consensus/quhash_import/trace.rs
+@@ -0,0 +1,423 @@
++//! Runs the import on generated queues and records, with wrong data, crashes and restarts, and writes every result and
++//! the resulting database state to the file named by `IMPORT_VECTORS`. The events come from `net_events` and `UtxoDiff`.
++//! `Vectors/Import.lean` does the same with the Lean definitions.
++use super::{Checkpoint, IndexEntry, index_entry, tests::import_point};
++use crate::model::stores::utxo_set::{UtxoKey, UtxoSetStoreReader};
++use kaspa_consensus_core::{
++    api::{ConsensusApi, QuHashImport},
++    errors::pruning::PruningImportError,
++    quhash::{HashedEvent, hash_utxo, net_events},
++    tx::{ScriptPublicKey, ScriptVec, TransactionOutpoint, UtxoEntry},
++    utxo::{UtxoAccumulator, utxo_diff::UtxoDiff},
++};
++use kaspa_database::prelude::{DB, StoreResultExt};
++use kaspa_hashes::Hash;
++use kaspa_quhash::{
++    Cursor, Event, EventKind, Frame, Hash384, Queue, QueueReader, SpendDiff, frame_root, link_frame,
++    wire::{encode_link, encode_metadata},
++};
++use kaspa_quhash_store::{ActiveFrameStore, ActiveFrameStoreReader, SpendSetStore};
++use rocksdb::WriteBatch;
++use std::{collections::HashSet, fmt::Write, sync::Arc};
++
++struct Rng(u64);
++impl Rng {
++    // splitmix64
++    fn next(&mut self) -> u64 {
++        self.0 = self.0.wrapping_add(0x9E3779B97F4A7C15);
++        let mut z = self.0;
++        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
++        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
++        z ^ (z >> 31)
++    }
++    fn below(&mut self, n: u64) -> u64 {
++        self.next() % n
++    }
++    fn b32(&mut self) -> [u8; 32] {
++        let mut b = [0u8; 32];
++        for i in 0..4 {
++            b[i * 8..i * 8 + 8].copy_from_slice(&self.next().to_le_bytes());
++        }
++        b
++    }
++}
++
++type Record = (TransactionOutpoint, UtxoEntry);
++struct Mem {
++    frames: Vec<Arc<Frame>>,
++    spent: HashSet<Hash384>,
++}
++impl QueueReader for Mem {
++    type Error = ();
++    fn frame(&self, seq: u64) -> Result<Arc<Frame>, ()> {
++        self.frames.get(seq as usize).cloned().ok_or(())
++    }
++    fn is_spent(&self, digest: &Hash384) -> Result<bool, ()> {
++        Ok(self.spent.contains(digest))
++    }
++}
++
++fn hex(b: &[u8]) -> String {
++    b.iter().map(|x| format!("{x:02x}")).collect()
++}
++fn record(r: &mut Rng, all: &[Record]) -> Record {
++    let outpoint = if !all.is_empty() && r.below(2) == 0 {
++        let p = all.last().unwrap().0;
++        TransactionOutpoint::new(p.transaction_id, p.index + r.below(300) as u32 + 1)
++    } else {
++        let id = Hash::from_bytes(r.b32());
++        TransactionOutpoint::new(id, r.below(3) as u32)
++    };
++    let amount = r.below(1000);
++    let daa = r.below(1000);
++    let coinbase = r.below(2) == 1;
++    let version = r.below(3) as u16;
++    let n = r.below(45);
++    let script: Vec<u8> = (0..n).map(|_| r.next() as u8).collect();
++    let covenant = if r.below(2) == 1 { Some(Hash::from_bytes(r.b32())) } else { None };
++    (outpoint, UtxoEntry::new(amount, ScriptPublicKey::new(version, ScriptVec::from_slice(&script)), daa, coinbase, covenant))
++}
++fn msg(e: PruningImportError) -> String {
++    match e {
++        PruningImportError::InvalidQuHash(s) => s.to_string(),
++        e => format!("{e:?}"),
++    }
++}
++
++/// Verified frames and the non-empty buckets of the stored checkpoint.
++fn checkpoint(db: &DB) -> (u64, Vec<(usize, u64)>) {
++    let cp: Checkpoint = bincode::deserialize(&db.get(super::CHECKPOINT.as_ref()).unwrap().unwrap()).unwrap();
++    let hist: Vec<u64> = bincode::deserialize(&bincode::serialize(&cp.histogram).unwrap()).unwrap();
++    (cp.position.verified_frames, hist.into_iter().enumerate().filter(|(_, c)| *c != 0).collect())
++}
++fn finish(import: Box<dyn QuHashImport>) -> String {
++    match import.finish(&|| ()) {
++        Ok(()) => "finish".into(),
++        Err(e) => format!("finish error {}", msg(e)),
++    }
++}
++
++#[test]
++fn trace() {
++    let mut out = String::new();
++    for id in 0..160u64 {
++        let mut r = Rng(900 + id);
++        let mut all: Vec<Record> = vec![];
++        let mut live: Vec<usize> = vec![];
++        let mut cursor = Cursor::initial();
++        let mut mem = Mem { frames: vec![], spent: HashSet::new() };
++        for _ in 0..1 + r.below(9) {
++            // the raw events and the diff of one mergeset, transaction by transaction
++            let mut raw: Vec<HashedEvent> = vec![];
++            let mut diff = UtxoDiff::default();
++            for _ in 0..1 + r.below(3) {
++                let k = r.below(5);
++                let m = r.below(4).min(live.len() as u64);
++                for _ in 0..m {
++                    let i = live.swap_remove(r.below(live.len() as u64) as usize);
++                    let (o, e) = &all[i];
++                    raw.remove_utxo(o, e);
++                    diff.with_diff_in_place(&UtxoDiff::new(Default::default(), [(*o, e.clone())].into_iter().collect())).unwrap();
++                }
++                for _ in 0..k {
++                    let x = record(&mut r, &all);
++                    raw.add_utxo(&x.0, &x.1);
++                    diff.with_diff_in_place(&UtxoDiff::new([x.clone()].into_iter().collect(), Default::default())).unwrap();
++                    live.push(all.len());
++                    all.push(x);
++                }
++            }
++            let es = net_events(raw, &diff);
++            let u = Queue::new(cursor, &mem).apply(&es).unwrap();
++            for x in u.spends.removed {
++                mem.spent.remove(&x);
++            }
++            mem.spent.extend(u.spends.added);
++            cursor = u.cursor;
++            if let Some(f) = u.frame {
++                mem.frames.push(Arc::new(f));
++            }
++        }
++        let first = (cursor.next_seq - cursor.frame_count) as usize;
++        // a committed but inconsistent queue: change one event and hash the chain again
++        if id % 2 == 1 && cursor.frame_count > 0 {
++            let mut fs: Vec<Vec<Event>> = mem.frames[first..].iter().map(|f| f.events().to_vec()).collect();
++            for _ in 0..1 + r.below(2) {
++                let j = r.below(fs.len() as u64) as usize;
++                let i = r.below(fs[j].len() as u64) as usize;
++                let (j2, v) = (r.below(fs.len() as u64) as usize, r.below(6));
++                let i2 = r.below(fs[j2].len() as u64) as usize;
++                if v >= 4 {
++                    // a second creation, older than a spend pair
++                    let active: Vec<Event> = fs.iter().flatten().skip(cursor.skip as usize + 1).copied().collect();
++                    let paired = |e: &&Event| {
++                        e.kind() == EventKind::Spend
++                            && active.iter().any(|c| c.kind() == EventKind::Create && c.digest() == e.digest())
++                    };
++                    let spent = active.iter().find(paired).copied();
++                    if let Some(e) = spent {
++                        let t = Hash::from_bytes([(e.bucket().index() as u8) << 1; 32]);
++                        fs[0][cursor.skip as usize] = Event::create(t, e.digest());
++                    }
++                    continue;
++                }
++                let (e, e2) = (fs[j][i], fs[j2][i2]);
++                let mut b = (e.bucket().index() as u8) << 1;
++                let mut create = e.kind() == EventKind::Create;
++                let mut x = e.digest();
++                match v {
++                    0 => x = e2.digest(),
++                    1 => b ^= 2,
++                    2 => create = !create,
++                    _ => {
++                        b = (e2.bucket().index() as u8) << 1;
++                        create = e2.kind() == EventKind::Create;
++                        x = e2.digest();
++                    }
++                }
++                let t = Hash::from_bytes([b; 32]);
++                fs[j][i] = if create { Event::create(t, x) } else { Event::spend(t, x) };
++            }
++            let mut prev = cursor.head_hash;
++            for (j, es) in fs.iter().enumerate() {
++                let root = frame_root(es).unwrap();
++                mem.frames[first + j] = Arc::new(Frame::from_storage(prev, root, es));
++                prev = link_frame(&prev, es.len(), &root);
++            }
++            cursor.tail_hash = prev;
++        }
++        let mut stream = vec![];
++        for f in mem.frames[first..].iter().rev() {
++            stream.extend_from_slice(&encode_link(f));
++            stream.extend_from_slice(f.event_bytes());
++        }
++        let mut recs: Vec<Record> = live.iter().map(|&i| all[i].clone()).collect();
++        recs.sort_by(|a, b| UtxoKey::from(a.0).as_ref().cmp(UtxoKey::from(b.0).as_ref()));
++        let bucket = |x: &Record| (x.0.transaction_id.as_bytes()[0] >> 1) as u32;
++        let digests: Vec<Hash384> = all.iter().map(|x| hash_utxo(&x.0, &x.1)).collect();
++        let metadata = encode_metadata(&cursor);
++        let (consensus, point) = import_point(&cursor);
++        writeln!(
++            out,
++            "import {id} {} length {} frames {} skip {} live {}",
++            cursor.commitment(),
++            cursor.length,
++            cursor.frame_count,
++            cursor.skip,
++            recs.len()
++        )
++        .unwrap();
++
++        // leftovers of an older pruning point, which the first `begin_queue` must clear
++        if id % 3 == 0 && !all.is_empty() {
++            let (a, z) = (digests[0], *digests.last().unwrap());
++            let mut batch = WriteBatch::default();
++            batch.put(super::index_key(a), []);
++            batch.put(super::index_key(z), [1u8]);
++            let added = if a == z { vec![a] } else { vec![a, z] };
++            let mut vs = consensus.virtual_stores.write();
++            vs.spend_set.apply_spends(&mut batch, SpendDiff { added: added.into_iter().collect(), ..Default::default() }).unwrap();
++            let mut act = consensus.active_frame_store.write();
++            act.apply_changes(&mut batch, 0..0, &[a, z]).unwrap();
++            let mut meta = consensus.pruning_meta_stores.write();
++            meta.utxo_set.write_many_batch(&mut batch, all[..1].iter()).unwrap();
++            consensus.db.write(batch).unwrap();
++        }
++
++        let mut import: Option<Box<dyn QuHashImport>> = None;
++        let (mut began, mut started, mut open) = (false, false, false);
++        let (mut off, mut pos) = (0usize, 0usize);
++        for n in 0..90 {
++            let mut res;
++            let mut done = false;
++            // on an error the import is dropped, as the sync flow does
++            let fail = |res: &mut String, import: &mut Option<Box<dyn QuHashImport>>, e: PruningImportError| {
++                *res = format!("{res} error {}", msg(e));
++                *import = None;
++            };
++            if import.is_none() {
++                let im = consensus.open_quhash_import(point).unwrap();
++                res = format!("open {:?}", im.queue_start());
++                (began, open) = (false, false);
++                import = Some(im);
++            } else if import.as_ref().unwrap().queue_start().is_some() {
++                let im = import.as_mut().unwrap();
++                if !began {
++                    let mut md = metadata.to_vec();
++                    let v = r.below(8);
++                    match v {
++                        0 => {
++                            let i = r.below(120) as usize;
++                            md[i] ^= 1;
++                        }
++                        1 => md.truncate(96),
++                        _ => {}
++                    }
++                    if v == 2 {
++                        res = finish(import.take().unwrap());
++                        writeln!(out, "import {id} {n} {res}").unwrap();
++                        continue;
++                    }
++                    res = "begin".into();
++                    match im.begin_queue(&md) {
++                        Ok(left) => {
++                            write!(res, " {left}").unwrap();
++                            off = stream.len() - left as usize;
++                            began = true;
++                            started = true;
++                        }
++                        Err(e) => fail(&mut res, &mut import, e),
++                    }
++                } else {
++                    let rest = stream.len() - off;
++                    let v = r.below(12);
++                    let mut size = 1 + r.below(rest.min(700) as u64) as usize;
++                    if v == 0 {
++                        res = "crash".into();
++                        import = None;
++                    } else {
++                        if v == 3 {
++                            size = rest;
++                        }
++                        let mut chunk = stream[off..off + size].to_vec();
++                        if v == 1 {
++                            let i = r.below(size as u64) as usize;
++                            chunk[i] ^= 1;
++                        }
++                        if v == 2 {
++                            chunk = stream[off..].to_vec();
++                            chunk.push(0);
++                        }
++                        res = format!("append {}", chunk.len());
++                        match im.append_queue(&chunk) {
++                            Ok(()) => {
++                                off += size;
++                                res += " ok";
++                            }
++                            Err(e) => fail(&mut res, &mut import, e),
++                        }
++                    }
++                }
++            } else if !open {
++                let im = import.as_mut().unwrap();
++                match r.below(9) {
++                    0 => {
++                        res = "crash".into();
++                        import = None;
++                    }
++                    1 => {
++                        res = "end".into();
++                        match im.end_utxo_range() {
++                            Ok(()) => res += " ok",
++                            Err(e) => fail(&mut res, &mut import, e),
++                        }
++                    }
++                    2 => {
++                        res = "utxos 0".into();
++                        match im.append_utxos(&[]) {
++                            Ok(()) => res += " ok",
++                            Err(e) => fail(&mut res, &mut import, e),
++                        }
++                    }
++                    3 if !checkpoint(&consensus.db).1.is_empty() => {
++                        // finish with records missing, with or without an open range
++                        if n % 2 == 1 {
++                            im.begin_utxo_range().unwrap();
++                        }
++                        res = finish(import.take().unwrap());
++                    }
++                    _ => match im.begin_utxo_range() {
++                        Some(range) => {
++                            res = format!("range {}..{}", range.start, range.end);
++                            open = true;
++                            pos = recs.iter().position(|x| bucket(x) >= range.start).unwrap_or(recs.len());
++                        }
++                        None => {
++                            res = "range none".into();
++                            done = true;
++                        }
++                    },
++                }
++            } else {
++                let im = import.as_mut().unwrap();
++                let v = r.below(16);
++                let size = (r.below(6) as usize).min(recs.len() - pos);
++                if v == 0 {
++                    res = "crash".into();
++                    import = None;
++                } else if v == 1 || pos == recs.len() {
++                    res = "end".into();
++                    match im.end_utxo_range() {
++                        Ok(()) => {
++                            res += " ok";
++                            open = false;
++                        }
++                        Err(e) => fail(&mut res, &mut import, e),
++                    }
++                } else {
++                    let mut batch = recs[pos..pos + size].to_vec();
++                    if v == 2 && size > 0 {
++                        batch.remove(r.below(size as u64) as usize);
++                    }
++                    if v == 3 && size > 0 {
++                        let i = r.below(size as u64) as usize;
++                        batch[i].1.amount += 1;
++                    }
++                    if v == 4 && size > 0 {
++                        let i = r.below(size as u64) as usize;
++                        let x = batch[i].clone();
++                        batch.insert(i, x);
++                    }
++                    if v == 5 {
++                        batch.push(all[r.below(all.len() as u64) as usize].clone());
++                    }
++                    if v == 6 && pos > 0 {
++                        batch.insert(0, recs[r.below(pos as u64) as usize].clone());
++                    }
++                    res = format!("utxos {}", batch.len());
++                    match im.append_utxos(&batch) {
++                        Ok(()) => {
++                            pos += size;
++                            res += " ok";
++                        }
++                        Err(e) => fail(&mut res, &mut import, e),
++                    }
++                }
++            }
++            writeln!(out, "import {id} {n} {res}").unwrap();
++            if started {
++                let (verified, hist) = checkpoint(&consensus.db);
++                let hist: Vec<String> = hist.iter().map(|(b, c)| format!("{b}:{c}")).collect();
++                let idx: Vec<String> = digests
++                    .iter()
++                    .map(|x| match index_entry(&consensus.db, *x) {
++                        None => "-".into(),
++                        Some(IndexEntry::Paired) => "P".into(),
++                        Some(IndexEntry::Unmatched(t)) => hex(&[t]),
++                    })
++                    .collect();
++                let vs = consensus.virtual_stores.read();
++                let spent: String = digests.iter().map(|x| if vs.spend_set.is_spent(x).unwrap() { '1' } else { '0' }).collect();
++                let act = consensus.active_frame_store.read();
++                let tails: Vec<String> = (0..cursor.frame_count + 1)
++                    .map(|s| act.active_tail(s).optional().unwrap().map_or("-".into(), |t| hex(&t.as_bytes()[..4])))
++                    .collect();
++                let meta = consensus.pruning_meta_stores.read();
++                let utxo: String = all
++                    .iter()
++                    .map(|x| match meta.utxo_set.get(&x.0).optional().unwrap() {
++                        None => '0',
++                        Some(e) if *e == x.1 => '1',
++                        Some(_) => '?',
++                    })
++                    .collect();
++                writeln!(out, "  {} [{}] {} | {spent} | {} | {utxo}", verified, hist.join(","), idx.join(""), tails.join(","))
++                    .unwrap();
++            }
++            if done {
++                break;
++            }
++        }
++    }
++    std::fs::write(std::env::var("IMPORT_VECTORS").unwrap(), out).unwrap();
++}

@@ -1,0 +1,21 @@
+name = "quhash"
+defaultTargets = ["QuHash"]
+
+[[lean_lib]]
+name = "QuHash"
+
+[[lean_lib]]
+name = "Vectors"
+roots = ["Vectors.Common"]
+
+[[lean_exe]]
+name = "queue-vectors"
+root = "Vectors.Queue"
+
+[[lean_exe]]
+name = "store-vectors"
+root = "Vectors.Store"
+
+[[lean_exe]]
+name = "import-vectors"
+root = "Vectors.Import"

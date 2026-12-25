@@ -1,0 +1,15 @@
+[package]
+name = "queue-vectors"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+kaspa-hashes = { path = "../../../../hashes" }
+kaspa-quhash = { path = "../../.." }
+
+[profile.release]
+debug-assertions = true
+overflow-checks = true
+
+[workspace]

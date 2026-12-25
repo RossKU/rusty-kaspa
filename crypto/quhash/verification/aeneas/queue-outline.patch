@@ -1,0 +1,65 @@
+--- a/crypto/quhash/src/queue.rs
++++ b/crypto/quhash/src/queue.rs
+@@ -93,26 +93,36 @@
+     /// this mergeset is dropped as soon as it reaches the head.
+     /// A failed read discards the whole update.
+     pub fn apply(mut self, events: &[Event]) -> Result<QueueUpdate, R::Error> {
+-        // Mark all spends up front so processing -a does not rotate an inherited +b
+-        // when -b appears later in the mergeset.
++        self.mark_all(events);
++        self.push_all(events)?;
++
++        // Scanning the entire inherited queue discards the matching creation for every pending spend.
++        // TODO(QuHash): Consider dropping this pass if L <= max(2N, 2B) suffices, where
++        // B bounds the full frame size in events, including rotations.
++        Ok(self.seal())
++    }
++
++    fn mark_all(&mut self, events: &[Event]) {
+         for &event in events {
+             if event.kind() == EventKind::Spend {
+                 self.spends.mark(event.digest());
+             }
+         }
++    }
+ 
++    fn push_all(&mut self, events: &[Event]) -> Result<(), R::Error> {
+         for &event in events {
+             self.push(event)?;
+         }
++        Ok(())
++    }
+ 
+-        // Scanning the entire inherited queue discards the matching creation for every pending spend.
+-        // TODO(QuHash): Consider dropping this pass if L <= max(2N, 2B) suffices, where
+-        // B bounds the full frame size in events, including rotations.
++    fn seal(mut self) -> QueueUpdate {
+         if self.cursor.length == 0 {
+             self.pending_events.retain(|event| event.kind() == EventKind::Create);
+         }
+         let frame = self.cursor.append_frame(self.pending_events);
+-        Ok(QueueUpdate { cursor: self.cursor, frame, spends: self.spends })
++        QueueUpdate { cursor: self.cursor, frame, spends: self.spends }
+     }
+ 
+     fn push(&mut self, event: Event) -> Result<(), R::Error> {
+@@ -122,10 +132,15 @@
+         }
+ 
+         for _ in 0..self.cursor.length.min(INSPECTIONS_PER_SPEND) {
+-            let event = self.pop_stored()?;
+-            if event.kind() == EventKind::Create && !self.spends.consume(&event.digest(), self.reader)? {
+-                self.pending_events.push(event);
+-            }
++            self.inspect()?;
++        }
++        Ok(())
++    }
++
++    fn inspect(&mut self) -> Result<(), R::Error> {
++        let event = self.pop_stored()?;
++        if event.kind() == EventKind::Create && !self.spends.consume(&event.digest(), self.reader)? {
++            self.pending_events.push(event);
+         }
+         Ok(())
+     }

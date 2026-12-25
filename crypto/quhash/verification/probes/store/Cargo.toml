@@ -1,0 +1,18 @@
+[package]
+name = "store-vectors"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+kaspa-database = { path = "../../../../../database" }
+kaspa-hashes = { path = "../../../../hashes" }
+kaspa-quhash = { path = "../../.." }
+kaspa-quhash-store = { path = "../../../../../consensus/quhash-store", features = ["test-utils"] }
+rocksdb = "0.24.0"
+
+[profile.release]
+debug-assertions = true
+overflow-checks = true
+
+[workspace]

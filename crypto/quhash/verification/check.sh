@@ -7,7 +7,7 @@ usage() {
 Usage: check.sh [lean] [vectors] [extraction] [mutations]   (default: lean vectors)
   lean        build all proofs and audit their axioms                      Lean 4.36.0
   vectors     compare the Lean definitions with the Rust crates            + Rust, and what RocksDB needs to build
-  extraction  extract queue.rs again and prove it equal to the definitions + Charon, Aeneas, see README.md
+  extraction  extract queue.rs and wire.rs again, prove them equal to the definitions + Charon, Aeneas, see README.md
   mutations   change the definitions one error at a time                   + Python 3
 U
     exit 2
@@ -81,9 +81,9 @@ check_extraction() {
     lake build QuHash.Bytes queue-vectors
     ".lake/build/bin/queue-vectors" > "$out/queue-lean.txt"
 
-    # The copy with the four helpers behaves like the original.
+    # The copy with the outlined helpers behaves like the original.
     copy_repo "$out/outlined"
-    patch --quiet --strip=1 --directory "$out/outlined" < "$here/aeneas/queue-outline.patch"
+    cat -- "$here"/aeneas/{queue,wire}-outline.patch | patch --quiet --strip=1 --directory "$out/outlined"
     probe "$out/outlined" queue > "$out/queue-outlined.txt"
     same queue "$out/queue-outlined.txt"
 
@@ -91,9 +91,13 @@ check_extraction() {
     mkdir -p -- "$x/QuHashRust"
     (
         cd -- "$out/outlined/crypto/quhash"
-        PATH="$tools/bin:$PATH" CARGO_TARGET_DIR="$x/target" charon cargo --preset=aeneas \
-            --start-from 'crate::queue::_::new' --start-from 'crate::queue::_::apply' --start-from 'crate::_::initial' \
-            --opaque hashbrown --opaque blake2b_simd --opaque kaspa_hashes --opaque zerocopy \
+        args=()
+        for f in queue::_::{new,apply} _::initial wire::{encode_metadata,open_cursor,encode_link,open_link} \
+            wire::decoder::_::{new,complete,remaining_bytes,read}; do args+=(--start-from "crate::$f"); done
+        args+=(--start-from '{impl core::default::Default for crate::wire::decoder::FrameDecoder}::default')
+        for f in crate::wire::{metadata_bytes,read_metadata,link_bytes,read_link,decoder::read_events} \
+            hashbrown blake2b_simd kaspa_hashes zerocopy; do args+=(--opaque "$f"); done
+        PATH="$tools/bin:$PATH" CARGO_TARGET_DIR="$x/target" charon cargo --preset=aeneas "${args[@]}" \
             --dest-file "$x/QuHashRust.llbc" -- --no-default-features --lib
     ) > "$x/charon.log" 2>&1 || { cat -- "$x/charon.log" >&2; exit 1; }
     "$tools/bin/aeneas" -backend lean -split-files -use-lean-modules false -no-progress-bar \
@@ -104,7 +108,7 @@ check_extraction() {
     cd -- "$x"
     LEAN_PATH="$x:$here/.lake/build/lib/lean:$(< "$tools/leanpath")"
     export LEAN_PATH
-    for module in TypesExternal Types FunsExternal Funs Hash Queue Pop Apply Main; do
+    for module in TypesExternal Types FunsExternal Funs Hash Queue Pop Apply Main Wire Decoder Stream; do
         "$lean" -o "QuHashRust/$module.olean" "QuHashRust/$module.lean"
     done
     "$lean" -DwarningAsError=true "$here/aeneas/Audit.lean"

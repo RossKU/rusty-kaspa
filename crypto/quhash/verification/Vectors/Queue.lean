@@ -89,6 +89,38 @@ def walk (id seed blocks mc ms : Nat) : IO Unit := (do
             oc := { oc with length := oc.length - j, skip := oc.skip + j }
           feedAll s!"wire {id} {n} v{v}" oc b max 4000 : M Unit).run' ⟨(1000 + id).toUInt64⟩
 
+/-- `layouts` of the probe. -/
+def layouts : M Unit := do
+  IO.println "size 120 104 49"
+  for i in [0:60] do
+    let x := (← next).toNat
+    let length := x >>> (1 + (← below 63))
+    let frameCount := 1 + (← below (max length 1))
+    let x := (← next).toNat
+    let skip := x >>> (1 + (← below 63))
+    let c : Cursor Hash48 := ⟨← digest, ← digest, length, frameCount, skip, (← next).toNat⟩
+    let m := encodeMetadata c
+    IO.println s!"metadata {i} {hex m}"
+    for n in [0, 48, 119, 120, 121, 128, 240] do
+      let o := openCursor H32 ((m ++ List.replicate 120 0).take n) (H32 m)
+      IO.println s!"metadata {i} {n} {match o with | none => "-" | some c => cur c}"
+    let prev ← digest
+    let root ← digest
+    let count := #[0, 1, 255, 256, 70000][← below 5]!
+    IO.println s!"link {i} {hex (encodeLink ⟨prev, root, List.replicate count ⟨1, root⟩⟩)}"
+    let count ← if (← below 8) = 0 then pure 0 else (do let x := (← next).toNat; pure (x >>> (← below 64)))
+    let l := prev.bytes ++ u64le count ++ root.bytes ++ List.replicate 104 0
+    for n in [0, 48, 103, 104, 105, 112, 208] do
+      let o := openLink H48 (l.take n) (hs.link prev count root)
+      IO.println s!"link {i} {n} {match o with | none => "-" | some (p, n, r) => s!"{hex p.bytes} {n} {hex r.bytes}"}"
+  let mut b : Bytes := []
+  for _ in [0:200] do b := b ++ [(← next).toUInt8]
+  for n in [0:201] do
+    let es := match decEvents (b.take n) with
+      | none => " -"
+      | some es => String.join (es.map fun (e : Event Hash48) => s!" {e.tag}:{hex e.digest.bytes}")
+    IO.println s!"events {n}{es}"
+
 def main : IO Unit := do
   (do
     IO.println s!"init {cur (Cursor.initial hs)}"
@@ -130,6 +162,7 @@ def main : IO Unit := do
       let tab := (Array.range 129).map g
       h := fun x => tab.getD x 0
       IO.println s!"hist {i} {opt (firstNonempty h)} {rangeEmpty h (min x y) (max x y)} {rangeEmpty h 0 128}" : M Unit).run' ⟨1⟩
+  layouts.run' ⟨2⟩
   walk 1 0 200 6 6
   walk 2 0 120 30 20
   walk 3 150 80 3 12

@@ -2,7 +2,7 @@ import QuHashRust.Funs
 import QuHash.Wire
 /-!
 The functions extracted by Aeneas from `crypto/quhash/src/queue.rs` compute the hand-written model `QuHash.apply`.
-Generated files: `Types.lean`, `Funs.lean`. Hand-written external functions: `FunsExternal.lean` (see `ext.py`).
+Generated files: `Types.lean`, `Funs.lean`. Hand-written external functions: `FunsExternal.lean`.
 -/
 open Aeneas Aeneas.Std Result ControlFlow Error
 open kaspa_quhash

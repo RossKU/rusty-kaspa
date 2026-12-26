@@ -1,4 +1,5 @@
 import QuHashRust.Main
+import QuHashRust.Stream
 import Lean
 /-! Fails if a module of the extraction declares an axiom or contains `sorry`, or if a listed theorem depends on
 anything but Lean's three standard axioms. Run by `check.sh extraction`. -/
@@ -6,7 +7,10 @@ open Lean Elab Command
 
 run_cmd do
   let env ← getEnv
-  let theorems := #[`Bridge.page_tree_ok, `Bridge.extracted_apply, `Bridge.exists_reader, `Bridge.rust_apply_correct]
+  let theorems := #[`Bridge.page_tree_ok, `Bridge.extracted_apply, `Bridge.exists_reader, `Bridge.rust_apply_correct,
+    `Bridge.encode_metadata_ok, `Bridge.open_cursor_ok, `Bridge.encode_link_ok, `Bridge.open_link_ok, `Bridge.position_new_ok,
+    `Bridge.complete_ok, `Bridge.remaining_bytes_ok, `Bridge.start_ok, `Bridge.read_ok, `Bridge.rust_feed_chunks,
+    `Bridge.feed_inv, `Bridge.rust_stream_safe, `Bridge.rust_stream_sound, `Bridge.rust_stream_accepted]
   for (decl, info) in env.constants do
     let some i := env.getModuleIdxFor? decl | continue
     if (`QuHashRust).isPrefixOf env.header.moduleNames[i.toNat]! then

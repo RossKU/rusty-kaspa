@@ -1,0 +1,68 @@
+--- a/crypto/quhash/src/wire/decoder.rs
++++ b/crypto/quhash/src/wire/decoder.rs
+@@ -46,6 +46,10 @@ struct PendingLink {
+     skip: usize,
+ }
+ 
++fn read_events(bytes: &[u8]) -> &[Event] {
++    <[Event]>::ref_from_bytes(bytes).unwrap()
++}
++
+ /// Reassemble arbitrary byte chunks. The scratch space grows only with bytes
+ /// received, and a link must authenticate before we buffer its payload.
+ #[derive(Default)]
+@@ -103,7 +107,7 @@ impl FrameDecoder {
+             return Ok(None);
+         }
+         let link = self.pending.take().unwrap();
+-        let events = <[Event]>::ref_from_bytes(&self.bytes).unwrap();
++        let events = read_events(&self.bytes);
+         if frame_root(events) != Some(link.root) {
+             return Err("frame root mismatch");
+         }
+--- a/crypto/quhash/src/wire.rs
++++ b/crypto/quhash/src/wire.rs
+@@ -29,12 +29,20 @@ pub fn encode_metadata(cursor: &Cursor) -> [u8; METADATA_SIZE] {
+         count: cursor.frame_count.into(),
+         skip: cursor.skip.into(),
+     };
++    metadata_bytes(metadata)
++}
++
++fn metadata_bytes(metadata: Metadata) -> [u8; METADATA_SIZE] {
+     zerocopy::transmute!(metadata)
+ }
+ 
++fn read_metadata(bytes: &[u8]) -> Option<Metadata> {
++    Metadata::read_from_bytes(bytes).ok()
++}
++
+ /// Authenticate the cursor before using any peer-supplied count. Number imported frames from zero.
+ pub fn open_cursor(bytes: &[u8], commitment: Hash) -> Option<Cursor> {
+-    let m = Metadata::read_from_bytes(bytes).ok()?;
++    let m = read_metadata(bytes)?;
+     let cursor = Cursor {
+         head_hash: m.head,
+         tail_hash: m.tail,
+@@ -63,12 +71,20 @@ struct Link {
+ 
+ pub fn encode_link(frame: &Frame) -> [u8; LINK_SIZE] {
+     let link = Link { prev_tail: frame.prev_tail(), count: (frame.events().len() as u64).into(), root: frame.frame_root() };
++    link_bytes(link)
++}
++
++fn link_bytes(link: Link) -> [u8; LINK_SIZE] {
+     zerocopy::transmute!(link)
+ }
+ 
++fn read_link(bytes: &[u8]) -> Option<Link> {
++    Link::read_from_bytes(bytes).ok()
++}
++
+ /// Verify a link before reading the event payload.
+ pub fn open_link(bytes: &[u8], expected_tail: Hash384) -> Option<(Hash384, usize, Hash384)> {
+-    let link = Link::read_from_bytes(bytes).ok()?;
++    let link = read_link(bytes)?;
+     let count = usize::try_from(link.count.get()).ok()?;
+     if count == 0 || link_frame(&link.prev_tail, count, &link.root) != expected_tail {
+         return None;

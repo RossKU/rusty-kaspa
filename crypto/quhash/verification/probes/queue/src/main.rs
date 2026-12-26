@@ -2,11 +2,17 @@
 //! `Vectors/Queue.lean` generates the same data and prints what the Lean definitions return.
 
 use kaspa_hashes::Hash;
-use kaspa_quhash::wire::{FrameDecoder, Position, encode_link, encode_metadata, open_cursor};
-use kaspa_quhash::{Bucket, BucketHistogram, Cursor, Event, EventKind, Frame, Hash384, Queue, QueueReader, QueueUpdate, frame_root};
+use kaspa_quhash::wire::{FrameDecoder, LINK_SIZE, METADATA_SIZE, Position, encode_link, encode_metadata, open_cursor, open_link};
+use kaspa_quhash::{
+    Bucket, BucketHistogram, Cursor, Event, EventKind, Frame, Hash384, Queue, QueueReader, QueueUpdate, frame_root, link_frame,
+};
 use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
+use zerocopy::FromBytes;
+
+// The two sizes that the extraction assumes. The offsets are checked by `layouts`.
+const _: () = assert!(LINK_SIZE == 104 && size_of::<Event>() == 49);
 
 struct Rng(u64);
 impl Rng {
@@ -279,6 +285,43 @@ fn walk(id: u64, seeded: u64, blocks: u64, mc: u64, ms: u64) {
         }
     }
 }
+/// Field order, widths, little-endian integers and exact lengths of the zerocopy layouts, with integers of all sizes.
+fn layouts() {
+    let mut r = Rng(2);
+    println!("size {METADATA_SIZE} {LINK_SIZE} {}", size_of::<Event>());
+    for i in 0..60 {
+        let length = r.next() >> (1 + r.below(63));
+        let frame_count = 1 + r.below(length.max(1));
+        let skip = r.next() >> (1 + r.below(63));
+        let c = Cursor { head_hash: r.digest(), tail_hash: r.digest(), length, frame_count, skip, next_seq: r.next() };
+        let mut m = encode_metadata(&c).to_vec();
+        println!("metadata {i} {}", hex(&m));
+        m.extend([0; 120]);
+        for n in [0, 48, 119, 120, 121, 128, 240] {
+            println!("metadata {i} {n} {}", open_cursor(&m[..n], c.commitment()).map_or("-".into(), |c| cur(&c)));
+        }
+        let (prev, root) = (r.digest(), r.digest());
+        let count = [0, 1, 255, 256, 70000][r.below(5) as usize];
+        let event = Event::create(Hash::from_bytes([0; 32]), root);
+        println!("link {i} {}", hex(&encode_link(&Frame::from_storage(prev, root, &vec![event; count]))));
+        let count = if r.below(8) == 0 { 0 } else { r.next() >> r.below(64) };
+        let mut l = [prev.as_bytes().as_slice(), &count.to_le_bytes(), root.as_bytes()].concat();
+        l.extend([0; 104]);
+        let tail = link_frame(&prev, count as usize, &root);
+        for n in [0, 48, 103, 104, 105, 112, 208] {
+            let o = open_link(&l[..n], tail);
+            println!("link {i} {n} {}", o.map_or("-".into(), |(p, n, r)| format!("{} {n} {}", hex(p.as_bytes()), hex(r.as_bytes()))));
+        }
+    }
+    // The decoder only passes multiples of 49 to `ref_from_bytes`, so call it here with every length.
+    let b: Vec<u8> = (0..200).map(|_| r.next() as u8).collect();
+    for n in 0..=b.len() {
+        let es = <[Event]>::ref_from_bytes(&b[..n]).ok().map(|es| {
+            es.iter().map(|e| format!(" {}:{}", e.bucket().tag(e.kind()), hex(e.digest().as_bytes()))).collect::<String>()
+        });
+        println!("events {n}{}", es.unwrap_or(" -".into()));
+    }
+}
 trait Init {
     fn initial_or_seed() -> Cursor;
 }
@@ -344,6 +387,7 @@ fn main() {
         let (x, y) = (x.min(y), x.max(y));
         println!("hist {i} {:?} {} {}", h.first_nonempty_bucket(), h.is_range_empty(x..y), h.is_empty());
     }
+    layouts();
     walk(1, 0, 200, 6, 6);
     walk(2, 0, 120, 30, 20);
     walk(3, 150, 80, 3, 12);

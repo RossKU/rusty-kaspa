@@ -1,5 +1,5 @@
 import Aeneas
-/-! External types used by queue.rs. The signatures come from the Aeneas template, the definitions are written by hand.
+/-! External types used by queue.rs and wire.rs. The signatures come from the Aeneas template, the definitions are written by hand.
 `opaque` types carry no information. -/
 open Aeneas Aeneas.Std Result ControlFlow Error
 set_option linter.dupNamespace false
@@ -46,5 +46,17 @@ opaque hashbrown.raw.alloc.inner.Global : Type
 @[reducible] def hashbrown.set.HashSet (T : Type _) (S : Type _) (A : Type _) : Type _ := List T
 
 /-- `kaspa_hashes::Hash` -/
-opaque kaspa_hashes.Hash : Type
+@[reducible] def kaspa_hashes.Hash : Type := Array Std.U8 32#usize
+
+/-- `kaspa_hashes::hashers::QuHashRoot`: the bytes written so far -/
+@[reducible] def kaspa_hashes.hashers.QuHashRoot : Type := List Std.U8
+
+/-- `zerocopy::byteorder::Order` -/
+opaque zerocopy.byteorder.Order : Type
+
+/-- `zerocopy::byteorder::LittleEndian` -/
+opaque zerocopy.byteorder.LittleEndian : Type
+
+/-- `zerocopy::byteorder::U64`: the integer it holds. Its eight bytes are part of the contracts in `FunsExternal.lean`. -/
+@[reducible] def zerocopy.byteorder.U64 (O : Type _) : Type := Std.U64
 

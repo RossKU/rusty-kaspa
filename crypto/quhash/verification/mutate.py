@@ -61,6 +61,8 @@ MUTANTS = [
     ("P10", "Import", [("utxo := fun _ => none, cursor := none","utxo := db.utxo, cursor := none")], "old UTXO set not cleared at the start"),
     ("P11", "Import", [("{ db with idx := fun _ => none, cp := some cp, spent","{ db with cp := some cp, spent")], "old record index not cleared at the start"),
     ("P12", "Import", [("if x ∈ s.acc.map (fun r => E.dg r.1 r.2) then none else db.idx x","db.idx x")], "index entry kept after its record"),
+    ("P13", "Import", [("virt := db.utxo, idx := fun _ => none","virt := db.virt, idx := fun _ => none")], "finish does not install the UTXO set"),
+    ("P14", "Import", [("cp := none, stable := true","stable := true")], "checkpoint kept after finish"),
     ("N1", "Chain", [("(H.filter (fun r => if r.1 then add r.2.1 else rem r.2.1))","(H.filter (fun r => if r.1 then add r.2.1 else true))")], "net_events keeps spends of outputs of the same block"),
     ("N2", "Chain", [("if H.length = len then H.map","if len ≤ H.length then H.map")], "net_events shortcut taken too often"),
 ]

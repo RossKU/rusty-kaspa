@@ -6,7 +6,7 @@ usage() {
     cat >&2 <<'U'
 Usage: check.sh [lean] [vectors] [extraction] [mutations]   (default: lean vectors)
   lean        build all proofs and audit their axioms                      Lean 4.36.0
-  vectors     compare the Lean definitions with the Rust crates            + Rust, and what RocksDB needs to build
+  vectors     compare the Lean definitions with the Rust crates            + Rust, what RocksDB needs to build, Python 3
   extraction  extract queue.rs and wire.rs again, prove them equal to the definitions + Charon, Aeneas, see README.md
   mutations   change the definitions one error at a time                   + Python 3
 U
@@ -55,7 +55,8 @@ check_vectors() {
     cd -- "$here"
     lake build queue-vectors store-vectors import-vectors
     for name in queue store import; do ".lake/build/bin/$name-vectors" > "$out/$name-lean.txt"; done
-    rm -f -- "$out/import-rust.txt"
+    .lake/build/bin/import-vectors json > "$out/test-vectors-lean.json"
+    rm -f -- "$out/import-rust.txt" "$out/test-vectors-rust.json"
     copy_repo "$out/rust"
     patch --quiet --strip=1 --directory "$out/rust" < "$here/probes/import-trace.patch"
     probe "$out/rust" queue > "$out/queue-rust.txt"
@@ -66,10 +67,13 @@ check_vectors() {
     (
         cd -- "$out/rust"
         export CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true CARGO_PROFILE_RELEASE_LTO=false
-        IMPORT_VECTORS="$out/import-rust.txt" cargo test --quiet --release -p kaspa-consensus --lib quhash_import::trace \
+        export IMPORT_VECTORS="$out/import-rust.txt" TEST_VECTORS="$out/test-vectors-rust.json"
+        cargo test --quiet --release -p kaspa-consensus --lib quhash_import::trace \
             > "$out/cargo.log" 2>&1 || { cat -- "$out/cargo.log" >&2; exit 1; }
     )
     same import "$out/import-rust.txt"
+    for side in rust lean; do cmp -- test-vectors.json "$out/test-vectors-$side.json"; done
+    python3 test-vectors.py
 }
 
 check_extraction() {

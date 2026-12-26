@@ -1,43 +1,25 @@
-diff --git a/consensus/src/consensus/quhash_import.rs b/consensus/src/consensus/quhash_import.rs
-index fbd8edf..56bedc7 100644
---- a/consensus/src/consensus/quhash_import.rs
-+++ b/consensus/src/consensus/quhash_import.rs
-@@ -4,6 +4,8 @@
- 
- #[cfg(test)]
- mod tests;
-+#[cfg(test)]
-+mod trace;
- 
- use super::{Consensus, storage::ConsensusStorage};
- use crate::{
-diff --git a/consensus/src/consensus/quhash_import/tests.rs b/consensus/src/consensus/quhash_import/tests.rs
-index 6f31ba4..68fadea 100644
---- a/consensus/src/consensus/quhash_import/tests.rs
-+++ b/consensus/src/consensus/quhash_import/tests.rs
-@@ -47,7 +47,7 @@ fn frame_bytes(frame: &Frame) -> Vec<u8> {
-     [encode_link(frame).as_slice(), frame.event_bytes()].concat()
- }
- 
--fn import_point(cursor: &Cursor) -> (TestConsensus, Hash) {
-+pub(super) fn import_point(cursor: &Cursor) -> (TestConsensus, Hash) {
-     let config = ConfigBuilder::new(TESTNET14_PARAMS).build();
-     let consensus = TestConsensus::new(&config);
-     let genesis = config.genesis.hash;
 diff --git a/consensus/src/consensus/quhash_import/trace.rs b/consensus/src/consensus/quhash_import/trace.rs
 new file mode 100644
-index 0000000..c19bfa9
+index 0000000..2404f47
 --- /dev/null
 +++ b/consensus/src/consensus/quhash_import/trace.rs
-@@ -0,0 +1,423 @@
+@@ -0,0 +1,768 @@
 +//! Runs the import on generated queues and records, with wrong data, crashes and restarts, and writes every result and
 +//! the resulting database state to the file named by `IMPORT_VECTORS`. The events come from `net_events` and `UtxoDiff`.
 +//! `Vectors/Import.lean` does the same with the Lean definitions.
-+use super::{Checkpoint, IndexEntry, index_entry, tests::import_point};
-+use crate::model::stores::utxo_set::{UtxoKey, UtxoSetStoreReader};
++use super::{Checkpoint, IndexEntry, index_entry};
++use crate::{
++    consensus::test_consensus::TestConsensus,
++    model::stores::{
++        utxo_set::{UtxoKey, UtxoSetStoreReader},
++        virtual_state::VirtualStateStoreReader,
++    },
++};
 +use kaspa_consensus_core::{
 +    api::{ConsensusApi, QuHashImport},
++    config::{ConfigBuilder, params::TESTNET14_PARAMS},
 +    errors::pruning::PruningImportError,
++    header::Header,
 +    quhash::{HashedEvent, hash_utxo, net_events},
 +    tx::{ScriptPublicKey, ScriptVec, TransactionOutpoint, UtxoEntry},
 +    utxo::{UtxoAccumulator, utxo_diff::UtxoDiff},
@@ -48,9 +30,14 @@ index 0000000..c19bfa9
 +    Cursor, Event, EventKind, Frame, Hash384, Queue, QueueReader, SpendDiff, frame_root, link_frame,
 +    wire::{encode_link, encode_metadata},
 +};
-+use kaspa_quhash_store::{ActiveFrameStore, ActiveFrameStoreReader, SpendSetStore};
++use kaspa_quhash_store::{ActiveFrameStore, ActiveFrameStoreReader, BlockQueueStore, SpendSetStore};
 +use rocksdb::WriteBatch;
-+use std::{collections::HashSet, fmt::Write, sync::Arc};
++use std::{
++    collections::HashSet,
++    fmt::Write,
++    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
++    sync::Arc,
++};
 +
 +struct Rng(u64);
 +impl Rng {
@@ -75,6 +62,7 @@ index 0000000..c19bfa9
 +}
 +
 +type Record = (TransactionOutpoint, UtxoEntry);
++#[derive(Clone)]
 +struct Mem {
 +    frames: Vec<Arc<Frame>>,
 +    spent: HashSet<Hash384>,
@@ -116,11 +104,32 @@ index 0000000..c19bfa9
 +    }
 +}
 +
++/// A node whose genesis commits to `cursor` and is the pruning point to import, so that `finish` can install the result.
++fn import_point(cursor: &Cursor) -> (TestConsensus, Hash) {
++    let mut config = ConfigBuilder::new(TESTNET14_PARAMS).build();
++    config.params.genesis.utxo_commitment = cursor.commitment();
++    config.params.genesis.hash = Header::from(&config.params.genesis).hash;
++    let consensus = TestConsensus::new(&config);
++    let mut batch = WriteBatch::default();
++    consensus.pruning_meta_stores.write().set_pruning_utxoset_stable_flag(&mut batch, false).unwrap();
++    consensus.db.write(batch).unwrap();
++    (consensus, config.params.genesis.hash)
++}
++
 +/// Verified frames and the non-empty buckets of the stored checkpoint.
 +fn checkpoint(db: &DB) -> (u64, Vec<(usize, u64)>) {
 +    let cp: Checkpoint = bincode::deserialize(&db.get(super::CHECKPOINT.as_ref()).unwrap().unwrap()).unwrap();
 +    let hist: Vec<u64> = bincode::deserialize(&bincode::serialize(&cp.histogram).unwrap()).unwrap();
 +    (cp.position.verified_frames, hist.into_iter().enumerate().filter(|(_, c)| *c != 0).collect())
++}
++/// For each record: absent, stored, or another entry stored at its outpoint.
++fn utxos(set: &impl UtxoSetStoreReader, all: &[Record]) -> String {
++    let code = |x: &Record| match set.get(&x.0).optional().unwrap() {
++        None => '0',
++        Some(e) if *e == x.1 => '1',
++        Some(_) => '?',
++    };
++    all.iter().map(code).collect()
 +}
 +fn finish(import: Box<dyn QuHashImport>) -> String {
 +    match import.finish(&|| ()) {
@@ -256,6 +265,35 @@ index 0000000..c19bfa9
 +            consensus.db.write(batch).unwrap();
 +        }
 +
++        // the import index, spend marks, active frames and UTXO set
++        let stores = || {
++            let idx: String = digests
++                .iter()
++                .map(|x| match index_entry(&consensus.db, *x) {
++                    None => "-".into(),
++                    Some(IndexEntry::Paired) => "P".into(),
++                    Some(IndexEntry::Unmatched(t)) => hex(&[t]),
++                })
++                .collect();
++            let vs = consensus.virtual_stores.read();
++            let spent: String = digests.iter().map(|x| if vs.spend_set.is_spent(x).unwrap() { '1' } else { '0' }).collect();
++            let act = consensus.active_frame_store.read();
++            let tails: Vec<String> = (0..cursor.frame_count + 1)
++                .map(|s| act.active_tail(s).optional().unwrap().map_or("-".into(), |t| hex(&t.as_bytes()[..4])))
++                .collect();
++            format!("{idx} | {spent} | {} | {}", tails.join(","), utxos(&consensus.pruning_meta_stores.read().utxo_set, &all))
++        };
++        // what `finish` adds: the block's cursor, the UTXO set and commitment of virtual, the flag; and what it removes
++        let installed = || {
++            let cp = consensus.db.get(super::CHECKPOINT.as_ref()).unwrap().is_some();
++            let queue = consensus.block_queue_store.block_cursor(point).optional().unwrap();
++            let queue =
++                queue.map_or("-".into(), |c| format!("{} {} {} {} {}", c.commitment(), c.length, c.frame_count, c.skip, c.next_seq));
++            let vs = consensus.virtual_stores.read();
++            let (count, stable) = (vs.utxo_set.iterator().count(), consensus.is_pruning_utxoset_stable());
++            let commitment = vs.state.get().unwrap().utxo_commitment.hash();
++            format!("checkpoint {cp} stable {stable} queue {queue} virtual {} {count} {commitment}", utxos(&vs.utxo_set, &all))
++        };
 +        let mut import: Option<Box<dyn QuHashImport>> = None;
 +        let (mut began, mut started, mut open) = (false, false, false);
 +        let (mut off, mut pos) = (0usize, 0usize);
@@ -420,36 +458,330 @@ index 0000000..c19bfa9
 +            if started {
 +                let (verified, hist) = checkpoint(&consensus.db);
 +                let hist: Vec<String> = hist.iter().map(|(b, c)| format!("{b}:{c}")).collect();
-+                let idx: Vec<String> = digests
-+                    .iter()
-+                    .map(|x| match index_entry(&consensus.db, *x) {
-+                        None => "-".into(),
-+                        Some(IndexEntry::Paired) => "P".into(),
-+                        Some(IndexEntry::Unmatched(t)) => hex(&[t]),
-+                    })
-+                    .collect();
-+                let vs = consensus.virtual_stores.read();
-+                let spent: String = digests.iter().map(|x| if vs.spend_set.is_spent(x).unwrap() { '1' } else { '0' }).collect();
-+                let act = consensus.active_frame_store.read();
-+                let tails: Vec<String> = (0..cursor.frame_count + 1)
-+                    .map(|s| act.active_tail(s).optional().unwrap().map_or("-".into(), |t| hex(&t.as_bytes()[..4])))
-+                    .collect();
-+                let meta = consensus.pruning_meta_stores.read();
-+                let utxo: String = all
-+                    .iter()
-+                    .map(|x| match meta.utxo_set.get(&x.0).optional().unwrap() {
-+                        None => '0',
-+                        Some(e) if *e == x.1 => '1',
-+                        Some(_) => '?',
-+                    })
-+                    .collect();
-+                writeln!(out, "  {} [{}] {} | {spent} | {} | {utxo}", verified, hist.join(","), idx.join(""), tails.join(","))
-+                    .unwrap();
++                writeln!(out, "  {verified} [{}] {}", hist.join(","), stores()).unwrap();
 +            }
 +            if done {
++                // everything is matched: finish, in two of three cases after a crash inside `finish`
++                let v = r.below(3);
++                if v == 0 {
++                    // after its first batch
++                    drop(import.take());
++                    let imported = Cursor { next_seq: cursor.frame_count, ..cursor };
++                    let mut batch = WriteBatch::default();
++                    consensus.block_queue_store.insert_batch(&mut batch, point, imported).unwrap();
++                    consensus.db.write(batch).unwrap();
++                } else if v == 1 {
++                    // after installing virtual, before its last batch
++                    let im = import.take().unwrap();
++                    assert!(catch_unwind(AssertUnwindSafe(|| im.finish(&|| resume_unwind(Box::new(()))))).is_err());
++                }
++                if v < 2 {
++                    writeln!(out, "import {id} crash {v}\n  {}\n  {}", stores(), installed()).unwrap();
++                    let mut im = consensus.open_quhash_import(point).unwrap();
++                    writeln!(out, "import {id} open {:?} range {:?}", im.queue_start(), im.begin_utxo_range()).unwrap();
++                    import = Some(im);
++                }
++                writeln!(out, "import {id} {}\n  {}\n  {}", finish(import.take().unwrap()), stores(), installed()).unwrap();
++                match consensus.open_quhash_import(point) {
++                    Ok(_) => writeln!(out, "import {id} open").unwrap(),
++                    Err(e) => writeln!(out, "import {id} open error {}", msg(e)).unwrap(),
++                }
 +                break;
 +            }
 +        }
 +    }
 +    std::fs::write(std::env::var("IMPORT_VECTORS").unwrap(), out).unwrap();
 +}
++
++/// The parent of each block of `test-vectors.json`, in processing order. Any other parent than the previous block is a reorg.
++const PARENTS: [i32; 16] = [-1, 0, 1, 2, 3, 2, 5, 6, 4, 8, 9, 7, 11, 12, 13, 14];
++
++#[derive(Clone)]
++struct State {
++    cursor: Cursor,
++    mem: Mem,
++    live: Vec<usize>,
++}
++
++fn list<T: ToString>(items: impl IntoIterator<Item = T>) -> String {
++    format!("[{}]", items.into_iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", "))
++}
++fn lines(items: &[String]) -> String {
++    format!("[\n    {}\n  ]", items.join(",\n    "))
++}
++fn stream(frames: &[Arc<Frame>]) -> Vec<u8> {
++    frames.iter().rev().flat_map(|f| [encode_link(f).as_slice(), f.event_bytes()].concat()).collect()
++}
++
++/// Imports a whole queue and record set as the sync flow does, and checks the installed UTXO set.
++fn import_all(committed: &Cursor, metadata: &[u8], stream: &[u8], records: &[Record]) -> Result<(), String> {
++    let (consensus, point) = import_point(committed);
++    let mut import = consensus.open_quhash_import(point).unwrap();
++    import.begin_queue(metadata).map_err(msg)?;
++    for chunk in stream.chunks(777) {
++        import.append_queue(chunk).map_err(msg)?;
++    }
++    if import.begin_utxo_range().is_some() {
++        import.append_utxos(records).map_err(msg)?;
++        import.end_utxo_range().map_err(msg)?;
++    }
++    import.finish(&|| ()).map_err(msg)?;
++    let vs = consensus.virtual_stores.read();
++    assert_eq!(vs.utxo_set.iterator().count(), records.len());
++    assert!(records.iter().all(|(o, e)| *vs.utxo_set.get(o).unwrap() == *e));
++    Ok(())
++}
++
++/// Writes the file named by `TEST_VECTORS`, which `check.sh` compares with `test-vectors.json` and with the Lean definitions.
++#[test]
++fn test_vectors() {
++    let mut r = Rng(1);
++    let event = |tag: u8, x: Hash384| {
++        let t = Hash::from_bytes([tag; 32]);
++        if tag & 1 == 1 { Event::create(t, x) } else { Event::spend(t, x) }
++    };
++    let tag = |e: &Event| e.bucket().tag(e.kind());
++    let bytes = |es: &[Event]| es.iter().map(|e| hex(&[tag(e)]) + &hex(e.digest().as_bytes())).collect::<String>();
++
++    // frames of several sizes: prefixes of one list of events
++    let pool: Vec<Event> = (0..321)
++        .map(|_| {
++            let t = r.next() as u8;
++            let mut x = [0u8; 48];
++            x[..32].copy_from_slice(&r.b32());
++            x[32..].copy_from_slice(&r.b32()[..16]);
++            event(t, Hash384::from_bytes(x))
++        })
++        .collect();
++    let start = Cursor::initial();
++    let frames: Vec<String> = [1, 2, 63, 64, 65, 128, 129, 192, 193, 257, 321]
++        .iter()
++        .map(|&n| {
++            let root = frame_root(&pool[..n]).unwrap();
++            let tail = link_frame(&start.tail_hash, n, &root);
++            format!("{{\"events\": {n}, \"root\": \"{}\", \"tail\": \"{}\"}}", hex(root.as_bytes()), hex(tail.as_bytes()))
++        })
++        .collect();
++
++    let mut all: Vec<Record> = vec![];
++    let mut states: Vec<State> = vec![];
++    let mut blocks: Vec<String> = vec![];
++    for (n, parent) in PARENTS.into_iter().enumerate() {
++        let empty = State { cursor: start, mem: Mem { frames: vec![], spent: HashSet::new() }, live: vec![] };
++        let State { cursor, mut mem, mut live } = if parent < 0 { empty } else { states[parent as usize].clone() };
++        let mut ops: Vec<String> = vec![];
++        let mut raw: Vec<HashedEvent> = vec![];
++        let mut diff = UtxoDiff::default();
++        // block 14 is empty, block 15 spends everything
++        for t in 0..[3, 0, 1][n.saturating_sub(13)] {
++            let m = if n == 15 { live.len() as u64 } else { (r.below(2) + if n < 11 { 0 } else { t }).min(live.len() as u64) };
++            for _ in 0..m {
++                let i = live.swap_remove(r.below(live.len() as u64) as usize);
++                let (o, e) = &all[i];
++                raw.remove_utxo(o, e);
++                diff.with_diff_in_place(&UtxoDiff::new(Default::default(), [(*o, e.clone())].into_iter().collect())).unwrap();
++                ops.push(format!("\"-{i}\""));
++            }
++            for _ in 0..if n == 15 { 0 } else { [6, 1][n.min(1)] + r.below(3) } {
++                let x = record(&mut r, &all);
++                raw.add_utxo(&x.0, &x.1);
++                diff.with_diff_in_place(&UtxoDiff::new([x.clone()].into_iter().collect(), Default::default())).unwrap();
++                ops.push(format!("\"+{}\"", all.len()));
++                live.push(all.len());
++                all.push(x);
++            }
++        }
++        let events = net_events(raw, &diff);
++        let u = Queue::new(cursor, &mem).apply(&events).unwrap();
++        let digests: Vec<Hash384> = all.iter().map(|x| hash_utxo(&x.0, &x.1)).collect();
++        let marks = |set: Vec<Hash384>| list((0..all.len()).filter(|&i| set.contains(&digests[i])));
++        let (added, removed) = (marks(u.spends.added.iter().copied().collect()), marks(u.spends.removed.clone()));
++        for x in u.spends.removed {
++            mem.spent.remove(&x);
++        }
++        mem.spent.extend(u.spends.added);
++        let c = u.cursor;
++        let (frame, root) = u.frame.as_ref().map_or(("null".into(), "null".into()), |f| {
++            (format!("\"{}\"", bytes(f.events())), format!("\"{}\"", hex(f.frame_root().as_bytes())))
++        });
++        // the ordinal of a frame is local: number the frames of this branch
++        mem.frames.extend(u.frame.map(Arc::new));
++        let mut utxos = live.clone();
++        utxos.sort();
++        blocks.push(format!(
++            "{{\"parent\": {parent}, \"ops\": {}, \"events\": \"{}\", \"frame\": {frame}, \"root\": {root}, \"marked\": {added}, \
++             \"unmarked\": {removed}, \"head\": \"{}\", \"tail\": \"{}\", \"length\": {}, \"frames\": {}, \"skip\": {}, \
++             \"commitment\": \"{}\", \"utxos\": {}}}",
++            list(ops),
++            bytes(&events),
++            hex(c.head_hash.as_bytes()),
++            hex(c.tail_hash.as_bytes()),
++            c.length,
++            c.frame_count,
++            c.skip,
++            c.commitment(),
++            list(utxos)
++        ));
++        states.push(State { cursor: c, mem, live });
++    }
++
++    // one more record, with the outpoint of a live one and another amount
++    let sorted = |s: &State, all: &[Record]| {
++        let mut l = s.live.clone();
++        l.sort_by(|&a, &b| UtxoKey::from(all[a].0).as_ref().cmp(UtxoKey::from(all[b].0).as_ref()));
++        l
++    };
++    let retained = |s: &State| s.mem.frames[(s.cursor.next_seq - s.cursor.frame_count) as usize..].to_vec();
++    const TARGET: usize = 10;
++    let target = &states[TARGET];
++    let live = sorted(target, &all);
++    let changed = all.len();
++    let mut x = all[live[1]].clone();
++    x.1.amount += 1;
++    all.push(x);
++    let get = |l: &[usize]| -> Vec<Record> { l.iter().map(|&i| all[i].clone()).collect() };
++    let result = |r: Result<(), String>| r.err().map_or("null".into(), |e| format!("\"{e}\""));
++
++    let mut sync = vec![];
++    for n in [0, 4, 10, 13, 15] {
++        let s = &states[n];
++        let (md, bytes, utxos) = (encode_metadata(&s.cursor), stream(&retained(s)), sorted(s, &all));
++        let error = result(import_all(&s.cursor, &md, &bytes, &get(&utxos)));
++        sync.push(format!(
++            "{{\"block\": {n}, \"metadata\": \"{}\", \"stream\": \"{}\", \"utxos\": {}, \"error\": {error}}}",
++            hex(&md),
++            hex(&bytes),
++            list(utxos)
++        ));
++    }
++
++    let md = encode_metadata(&target.cursor).to_vec();
++    let good = stream(&retained(target));
++    let mut rejected = vec![];
++    let mut reject = |what: &str, change: String, md: &[u8], stream: &[u8], utxos: &[usize]| {
++        let error = result(import_all(&target.cursor, md, stream, &get(utxos)));
++        rejected.push(format!("{{\"block\": {TARGET}, \"case\": \"{what}\", {change}, \"error\": {error}}}"));
++    };
++    let flip = |b: &[u8], i: usize, v: u8| {
++        let mut b = b.to_vec();
++        b[i] ^= v;
++        b
++    };
++    for (what, m) in
++        [("head hash changed", flip(&md, 0, 1)), ("length changed", flip(&md, 96, 1)), ("metadata cut", md[..96].to_vec())]
++    {
++        reject(what, format!("\"metadata\": \"{}\"", hex(&m)), &m, &good, &live);
++    }
++    for (what, i, v) in [
++        ("tail of the previous frame changed", 0, 1),
++        ("event count changed", 48, 1),
++        ("frame root changed", 56, 1),
++        ("event tag changed", 104, 2),
++        ("last digest changed", good.len() - 1, 1),
++    ] {
++        reject(what, format!("\"stream_xor\": [{i}, {v}]"), &md, &flip(&good, i, v), &live);
++    }
++    reject("stream too long", "\"stream_append\": \"00\"".into(), &md, &[good.as_slice(), &[0]].concat(), &live);
++    reject("stream too short", format!("\"stream_length\": {}", good.len() - 1), &md, &good[..good.len() - 1], &live);
++    let spent = (0..changed).find(|i| target.mem.spent.contains(&hash_utxo(&all[*i].0, &all[*i].1))).unwrap();
++    let at = live.iter().position(|&i| UtxoKey::from(all[i].0).as_ref() > UtxoKey::from(all[spent].0).as_ref()).unwrap_or(live.len());
++    let edit = |f: &dyn Fn(&mut Vec<usize>)| {
++        let mut l = live.clone();
++        f(&mut l);
++        l
++    };
++    for (what, l) in [
++        ("first record missing", edit(&|l| drop(l.remove(0)))),
++        ("last record missing", edit(&|l| drop(l.pop()))),
++        ("records out of order", edit(&|l| l.swap(0, 1))),
++        ("record sent twice", edit(&|l| l.insert(0, l[0]))),
++        ("amount changed", edit(&|l| l[1] = changed)),
++        ("spent record added", edit(&|l| l.insert(at, spent))),
++    ] {
++        reject(what, format!("\"utxos\": {}", list(l.iter())), &md, &good, &l);
++    }
++
++    // a header that commits to an inconsistent queue
++    let mut inconsistent = vec![];
++    let old = retained(target);
++    let skip = target.cursor.skip as usize;
++    let active: Vec<Event> = old.iter().flat_map(|f| f.events().to_vec()).skip(skip + 1).collect();
++    let created = |x: Hash384| active.iter().any(|c| c.kind() == EventKind::Create && c.digest() == x);
++    let pair = *active.iter().find(|e| e.kind() == EventKind::Spend && created(e.digest())).unwrap();
++    let newest = *active.iter().rev().find(|e| e.kind() == EventKind::Create).unwrap();
++    for (what, from, to) in [
++        ("created again before a spent pair", None, event(tag(&pair) | 1, pair.digest())),
++        ("created twice", None, newest),
++        ("spend in another bucket", Some(pair), event(tag(&pair) ^ 2, pair.digest())),
++    ] {
++        let mut prev = target.cursor.head_hash;
++        let mut frames = vec![];
++        for (j, f) in old.iter().enumerate() {
++            let mut es = f.events().to_vec();
++            match from {
++                None if j == 0 => es[skip] = to,
++                Some(from) => es.iter_mut().filter(|e| **e == from).for_each(|e| *e = to),
++                _ => {}
++            }
++            let root = frame_root(&es).unwrap();
++            frames.push(Arc::new(Frame::from_storage(prev, root, &es)));
++            prev = link_frame(&prev, es.len(), &root);
++        }
++        let c = Cursor { tail_hash: prev, ..target.cursor };
++        let (md, bytes) = (encode_metadata(&c), stream(&frames));
++        let error = result(import_all(&c, &md, &bytes, &get(&live)));
++        inconsistent.push(format!(
++            "{{\"block\": {TARGET}, \"case\": \"{what}\", \"commitment\": \"{}\", \"metadata\": \"{}\", \"stream\": \"{}\", \"error\": {error}}}",
++            c.commitment(),
++            hex(&md),
++            hex(&bytes)
++        ));
++    }
++
++    let records: Vec<String> = all
++        .iter()
++        .map(|(o, e)| {
++            format!(
++                "{{\"txid\": \"{}\", \"index\": {}, \"amount\": {}, \"script_version\": {}, \"script\": \"{}\", \"daa_score\": {}, \
++                 \"coinbase\": {}, \"covenant_id\": {}, \"digest\": \"{}\"}}",
++                o.transaction_id,
++                o.index,
++                e.amount,
++                e.script_public_key.version,
++                hex(e.script_public_key.script()),
++                e.block_daa_score,
++                e.is_coinbase,
++                e.covenant_id.map_or("null".into(), |c| format!("\"{c}\"")),
++                hex(hash_utxo(o, e).as_bytes())
++            )
++        })
++        .collect();
++    let out = format!(
++        "{{\n  \"about\": \"QuHash test vectors. test-vectors.py reads this file and recomputes every value.\",\n  \
++         \"initial\": {{\"tail\": \"{}\", \"commitment\": \"{}\"}},\n  \"events\": \"{}\",\n  \"frames\": {},\n  \"records\": {},\n  \
++         \"blocks\": {},\n  \"sync\": {},\n  \"rejected\": {},\n  \"inconsistent\": {}\n}}\n",
++        hex(start.tail_hash.as_bytes()),
++        start.commitment(),
++        bytes(&pool),
++        lines(&frames),
++        lines(&records),
++        lines(&blocks),
++        lines(&sync),
++        lines(&rejected),
++        lines(&inconsistent)
++    );
++    std::fs::write(std::env::var("TEST_VECTORS").unwrap(), out).unwrap();
++}
+diff --git a/consensus/src/consensus/quhash_import.rs b/consensus/src/consensus/quhash_import.rs
+index fbd8edf..56bedc7 100644
+--- a/consensus/src/consensus/quhash_import.rs
++++ b/consensus/src/consensus/quhash_import.rs
+@@ -4,6 +4,8 @@
+ 
+ #[cfg(test)]
+ mod tests;
++#[cfg(test)]
++mod trace;
+ 
+ use super::{Consensus, storage::ConsensusStorage};
+ use crate::{

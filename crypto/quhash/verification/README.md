@@ -29,9 +29,15 @@ Rows marked * end in "or here is an explicit hash collision".
   `read` is written in Lean.
 - A [script](aeneas/patch_generated.py) replaces five circular `zerocopy` fields, which are never read.
 - Rust and Lean print the same lines on generated valid and invalid data: 5,966 for queue, hashes, layouts and decoder, 2,796 for the
-  stores, 17,890 for `net_events` and import.
-- Of 49 single errors put into the definitions by `mutate.py`, 48 make a proof fail and 47 change the printed results. The one that
+  stores, 18,622 for `net_events` and import, with 106 finished imports.
+- Of 51 single errors put into the definitions by `mutate.py`, 49 make a proof fail and 49 change the printed results. The one that
   escapes both only prefetches more.
+
+## Test vectors
+
+[`test-vectors.json`](test-vectors.json) is for other implementations: record digests, frame roots, 16 blocks with reorgs, 5 imports,
+and 19 imports to refuse. The Rust code and the Lean definitions both produce this file, and
+[`test-vectors.py`](test-vectors.py) recomputes it with `hashlib` alone.
 
 ## Assumed
 
@@ -46,16 +52,16 @@ Rows marked * end in "or here is an explicit hash collision".
 
 ## Not covered
 
-- The serving side (`quhash_export.rs`), the virtual state computed after an import, concurrency, networking, running time, the compiler.
-- The comparison never runs an import through a successful `finish`.
+- The serving side (`quhash_export.rs`), concurrency, networking, running time, the compiler.
+- The virtual state after an import. The comparison checks its UTXO set and commitment, with genesis as the pruning point.
 - That 5 inspections per spend are too few here (proved in the paper's development for its own algorithm).
 
 ## Run
 
-Needs Lean 4.36.0 (elan), Rust and what RocksDB needs to build.
+Needs Lean 4.36.0 (elan), Python 3, Rust and what RocksDB needs to build.
 
 ```sh
 ./check.sh              # proofs, axiom audit, comparison with Rust
 ./check.sh extraction   # Charon and Aeneas 6aaefc2 from crypto/field-tower/verification/aeneas/setup.sh (#1207) or AENEAS_HOME
-./check.sh mutations    # Python 3
+./check.sh mutations    # one error at a time
 ```

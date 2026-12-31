@@ -44,7 +44,7 @@ tower_modules=(
     TowerSpec TowerLaws TowerShape TowerBlocks TowerSparse TowerDescriptor TowerModel TowerQuotient TowerEncoding
     TowerConvolution TowerRemainder TowerReduction TowerElements TowerSubtraction TowerProduct TowerShortcuts TowerNormalForm
     TowerExtensionSpec TowerOperators TowerRecurrence TowerExtension TowerUnique TowerExamples TowerTheorems TowerAdditionalTheorems
-    TowerSums LinearReduction DeferredSums ReductionPrice ScriptVerdict WordKernel KernelTower MixedLevels Encodings
+    TowerSums LinearReduction DeferredSums ReductionPrice ScriptVerdict WordKernel KernelTower MixedLevels Encodings BinaryFields
 )
 (
     cd -- "$script_dir/.."
@@ -65,6 +65,7 @@ modules=(
     MixedProduct MulBlocks MulWrapper ApplyArithmetic PublicProof EndToEnd PublicTheorems MontgomeryPublic
     NativeArithmetic NativeCodec NativeBackend WideArithmetic WideCodec
     KernelLoops KernelCells KernelRefinement LevelCheck
+    BinaryLoops BinaryReduction BinaryCodec BinaryBackend
     ResidueSpec ResidueDefine ResidueApply ResidueEndToEnd ResidueTheorems
 )
 for module in "${modules[@]}"; do
@@ -104,8 +105,14 @@ run_cmd do
     `FieldTower.residues.ResidueTower.define, `FieldTower.residues.ResidueTower.apply,
     `FieldTower.residues.ResidueTower.operation_counts,
     `FieldTower.word.Word.recognize, `FieldTower.word.Word.apply, `FieldTower.word.Word.sum,
-    `FieldTower.reduce.Reduction.result_level]
+    `FieldTower.reduce.Reduction.result_level,
+    `FieldTower.binary.Portable.Insts.Field_towerBinaryCarrylessMul.clmul,
+    `FieldTower.binary.Gf2.new, `FieldTower.binary.Gf2.add_product, `FieldTower.binary.Gf2.reduce]
   let mut methods := methods
+  let binary := "FieldTower.binary.Gf2.Insts.Field_towerBaseArrayU64N"
+  methods := methods.push binary.toName
+  for method in ["width", "decode", "encode", "zero", "add", "sub", "mul"] do
+    methods := methods.push (s!"{binary}.{method}").toName
   for backend in ["U64", "Uint"] do
     let adapter := s!"FieldTower.coefficients.Residues{backend}.Insts.Field_towerBase{backend}"
     methods := methods.push adapter.toName
@@ -172,6 +179,13 @@ run_cmd do
     (`KernelRefinement, `FieldTowerVerification.Kernel.apply_sub_correct),
     (`KernelRefinement, `FieldTowerVerification.Kernel.sum_correct),
     (`LevelCheck, `FieldTowerVerification.Levels.result_level_spec),
+    (`BinaryLoops, `FieldTowerVerification.Binary.portable),
+    (`BinaryBackend, `FieldTowerVerification.Binary.new_spec),
+    (`BinaryBackend, `FieldTowerVerification.Binary.arithmetic_laws),
+    (`BinaryBackend, `FieldTowerVerification.Binary.codec_laws),
+    (`BinaryBackend, `FieldTowerVerification.Binary.sum_of_products),
+    (`BinaryBackend, `FieldTowerVerification.Binary.define_apply),
+    (`BinaryBackend, `FieldTowerVerification.Binary.packs),
     (`ResidueDefine, `FieldTowerVerification.residue_define_matches),
     (`ResidueApply, `FieldTowerVerification.residue_apply_matches),
     (`ResidueApply, `FieldTowerVerification.residue_counts_matches),

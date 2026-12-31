@@ -10,6 +10,8 @@ extern crate std;
 use alloc::{vec, vec::Vec};
 
 #[cfg(feature = "residues")]
+mod binary;
+#[cfg(feature = "residues")]
 mod coefficients;
 #[cfg(feature = "residues")]
 mod linear;
@@ -21,6 +23,8 @@ mod residues;
 mod sums;
 #[cfg(feature = "residues")]
 mod word;
+#[cfg(feature = "residues")]
+pub use binary::{CarrylessMul, Gf2, Portable};
 #[cfg(feature = "residues")]
 pub use linear::ReduceCounts;
 #[cfg(feature = "residues")]

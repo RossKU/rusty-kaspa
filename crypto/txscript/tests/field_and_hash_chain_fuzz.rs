@@ -304,8 +304,8 @@ fn dense_field_multiplication_rounds_each_product_price_up() {
 #[test]
 fn field_definition_caps_total_degree() {
     let script = |degree| {
-        let mut levels = vec![2, 0, 0, degree];
-        levels.resize(4 + 2 * usize::from(degree), 0);
+        let mut levels = vec![2, 0, degree];
+        levels.resize(3 + usize::from(degree), 0);
         let mut script = vec![];
         push(&mut script, &[2]);
         push(&mut script, &levels);

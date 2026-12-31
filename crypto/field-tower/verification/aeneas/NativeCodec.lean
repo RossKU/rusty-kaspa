@@ -36,7 +36,7 @@ private theorem u64_from_bytes (buf : Array U8 8#usize) :
   change word.bv.toNat = _
   rw [hword, BitVec.toNat_cast, fromLEBytes_value]
 
-private theorem u64_to_bytes (word : U64) :
+theorem u64_to_bytes (word : U64) :
     lift (core.num.U64.to_le_bytes word) ⦃ bytes => bytes.val = littleEndianBytes 8 word.val ⦄ := by
   apply spec_mono (core.num.U64.to_le_bytes.step_spec word)
   intro bytes hbytes

@@ -4,6 +4,7 @@
 // [FIPS197 n]: NIST FIPS 197 (2023 update), section or equation n. https://doi.org/10.6028/NIST.FIPS.197-upd1
 // Code references are formatted as `owner/repo@commit path:lines`.
 
+mod binary;
 pub(crate) mod reduce;
 
 use crate::TxScriptError;
@@ -36,11 +37,45 @@ const REDUCE_WORD_UNITS: [u64; 5] = [24, 10, 300, 45, 10];
 const REDUCE_KERNEL_UNITS: [u64; 5] = [6, 6, 60, 6, 5];
 // Added for each coefficient if the modulus does not fill its backend, which needs a slower copy.
 const REDUCE_PARTIAL_WIDTH_UNITS: u64 = 31;
+// Packed binary fields, for CPUs without a carryless multiplication.
+const REDUCE_BINARY_UNITS: [[u64; 3]; 5] = [[60, 10, 0], [20, 0, 500], [200, 0, 500], [200, 0, 1_000], [10, 5, 0]];
 // The call, the start of a gate or a sum, and one cell, without and with kernels.
 const REDUCE_FIXED_UNITS: [[u64; 3]; 2] = [[4_400, 150, 30], [1_900, 200, 15]];
 
+enum Math {
+    Residues(ResidueTower),
+    Binary(binary::Binary),
+}
+
+macro_rules! each_math {
+    ($math:expr, $tower:ident => $body:expr) => {
+        match $math {
+            Math::Residues($tower) => $body,
+            Math::Binary($tower) => $body,
+        }
+    };
+}
+
+impl Math {
+    fn width_at_level(&self, level: u8) -> Option<usize> {
+        each_math!(self, tower => tower.width_at_level(level))
+    }
+
+    fn reduce(
+        &mut self,
+        plan: &Reduction<'_>,
+        seeds: &[u8],
+        a: &[u8],
+        b: &[u8],
+        mask: &[u8],
+        defer: bool,
+    ) -> Result<Vec<u8>, TowerError> {
+        each_math!(self, tower => tower.reduce(plan, seeds, a, b, mask, defer))
+    }
+}
+
 pub struct Field {
-    math: ResidueTower,
+    math: Math,
     width: usize,
     limbs: u64,
 }
@@ -63,47 +98,58 @@ fn pricing_limbs(width: usize) -> u64 {
 
 impl Field {
     pub fn define(p: &[u8], levels: &[u8]) -> Result<Self, TxScriptError> {
+        // p = 2 with an extension selects the packed binary implementation.
+        if p == [2] && !levels.is_empty() {
+            let math = binary::Binary::define(levels)?;
+            let width = math.width();
+            return Ok(Self { math: Math::Binary(math), width, limbs: width.div_ceil(8) as u64 });
+        }
         let math = ResidueTower::define(p, levels).map_err(|error| match error {
             DefineError::InvalidModulus => {
                 TxScriptError::InvalidState("expected a minimally encoded modulus between 2 and 2^4096 - 1".into())
             }
             DefineError::Tower(error) => field_error(error),
         })?;
-        Ok(Self { math, width: p.len(), limbs: pricing_limbs(p.len()) })
+        Ok(Self { math: Math::Residues(math), width: p.len(), limbs: pricing_limbs(p.len()) })
     }
 
     /// Applies the given operation to the field elements `a` and `b`.
     pub fn apply(&mut self, op: FieldOp, a: &[u8], b: &[u8]) -> Result<Vec<u8>, TxScriptError> {
-        self.math.apply(op, a, b).map_err(field_error)
+        each_math!(&mut self.math, tower => tower.apply(op, a, b)).map_err(field_error)
     }
 
     /// Returns the number of units required for the given operation and width.
     pub fn units(&self, op: FieldOp, width: usize) -> Result<u64, TxScriptError> {
-        let (degree, products) = self.math.operation_counts(op, width).map_err(field_error)?;
+        let (degree, products) = each_math!(&self.math, tower => tower.operation_counts(op, width)).map_err(field_error)?;
         Ok(operation_units(op, self.limbs, degree, products))
     }
 
     /// The lower price of the two schedules, and whether it defers.
     fn reduce_plan_units(&self, plan: &Reduction<'_>, zero_seeds: bool, masked: bool) -> (u64, bool) {
-        let units =
-            |defer| self.math.reduce_counts(plan, zero_seeds, masked, defer).map_or(u64::MAX, |counts| self.reduce_units(counts));
+        let units = |defer| {
+            each_math!(&self.math, tower => tower.reduce_counts(plan, zero_seeds, masked, defer))
+                .map_or(u64::MAX, |counts| self.reduce_units(counts))
+        };
         let (by_gates, deferred) = (units(false), units(true));
         (by_gates.min(deferred), deferred < by_gates)
     }
 
     fn reduce_units(&self, counts: ReduceCounts) -> u64 {
         let ReduceCounts { coefficients, products, sums, reduced_products, starts, cells, added, kernel } = counts;
+        let binary = matches!(self.math, Math::Binary(_));
         let mut prices = match self.limbs {
+            limbs if binary => REDUCE_BINARY_UNITS.map(|[constant, linear, square]| constant + (linear + square * limbs) * limbs),
             _ if kernel => REDUCE_KERNEL_UNITS,
             1 if self.width <= 4 => REDUCE_SHORT_UNITS,
             1 => REDUCE_WORD_UNITS,
             limbs => REDUCE_LIMB_UNITS.map(|[constant, linear, square]| constant + (linear + square * limbs) * limbs),
         };
-        if self.width != 4 && !BACKEND_BYTE_WIDTHS.contains(&self.width) {
+        if !binary && self.width != 4 && !BACKEND_BYTE_WIDTHS.contains(&self.width) {
             prices[0] += REDUCE_PARTIAL_WIDTH_UNITS;
         }
+        let first_level = each_math!(&self.math, tower => tower.width_at_level(1));
         // Only a quadratic first level is multiplied without recursion. With more limbs, the products take most of the time.
-        if !kernel && self.limbs == 1 && self.math.width_at_level(1).is_some_and(|width| width != 2 * self.width) {
+        if !binary && !kernel && self.limbs == 1 && first_level.is_some_and(|width| width != 2 * self.width) {
             prices[3] *= 2;
         }
         let [call, start, cell] = REDUCE_FIXED_UNITS[usize::from(kernel)];
@@ -299,7 +345,7 @@ mod tests {
     fn random_towers_obey_ring_laws() {
         let two = BigUint::from(2u8);
         let moduli: Vec<BigUint> =
-            [2u64, 3, 6, 15, 251, 256, 65537, (1 << 31) - 1, 15 * (1 << 27) + 1, 0xffff_ffff_0000_0001, u64::MAX - 58]
+            [3u64, 6, 15, 251, 256, 65537, (1 << 31) - 1, 15 * (1 << 27) + 1, 0xffff_ffff_0000_0001, u64::MAX - 58]
                 .into_iter()
                 .map(BigUint::from)
                 .chain([
@@ -423,7 +469,7 @@ mod tests {
             let x: Vec<u8> = pairs.iter().flat_map(|(a, _)| enc(a)).collect();
             let y: Vec<u8> = pairs.iter().flat_map(|(_, b)| enc(b)).collect();
             let plan = Reduction { rows: 1, cols, levels: [1; 3], modes: [InputMode::Matrix; 2], reverse: false, gates: &gates };
-            assert!(f.math.reduce_counts(&plan, true, false, false).unwrap().kernel);
+            assert!(each_math!(&f.math, tower => tower.reduce_counts(&plan, true, false, false)).unwrap().kernel);
             for defer in [false, true] {
                 assert_eq!(f.math.reduce(&plan, &[], &x, &y, &[], defer).unwrap(), enc(&sum));
             }
@@ -438,7 +484,7 @@ mod tests {
         let (one, two) = (BigUint::from(1u8), BigUint::from(2u8));
         let mut rng = StdRng::seed_from_u64(13);
         let mut moduli: Vec<BigUint> =
-            [2, 3, 6, 256, P as u64, 1 << 32, 15 * (1 << 27) + 1, 0xffff_ffff_0000_0001].into_iter().map(BigUint::from).collect();
+            [3, 6, 256, P as u64, 1 << 32, 15 * (1 << 27) + 1, 0xffff_ffff_0000_0001].into_iter().map(BigUint::from).collect();
         moduli.extend([two.pow(255) - 19u8, BigUint::parse_bytes(BLS12_381_P, 16).unwrap()]);
         // Exercise both sides of each 64-bit limb boundary, including the first even modulus above it.
         for bits in (64..4096).step_by(64) {

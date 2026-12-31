@@ -15,7 +15,7 @@ pub(super) fn valid_modulus(p: &[u8]) -> bool {
     !p.is_empty() && p[p.len() - 1] != 0 && (p.len() != 1 || p[0] != 1)
 }
 
-fn word(bytes: &[u8]) -> u64 {
+pub(super) fn word(bytes: &[u8]) -> u64 {
     match bytes.len() {
         4 => u64::from(u32::from_le_bytes(bytes.try_into().unwrap())),
         8 => u64::from_le_bytes(bytes.try_into().unwrap()),

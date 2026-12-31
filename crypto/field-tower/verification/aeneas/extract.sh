@@ -73,7 +73,7 @@ cd -- "$crate_dir"
 {
     printf 'Charon %s\n%s\n%s\n' "$charon_version" "$aeneas_version" "$rustc_version"
     printf 'Target %s, overflow checks enabled, residues feature enabled\n' "$target"
-    sha256sum src/lib.rs src/coefficients.rs src/residues.rs src/reduce.rs src/word.rs \
+    sha256sum src/lib.rs src/coefficients.rs src/residues.rs src/reduce.rs src/word.rs src/binary.rs \
         "$tool_home/archives/ruint-$ruint_version.crate" "$tool_home/archives/ruint-macro-$ruint_macro_version.crate"
 } >"$output_dir/provenance.txt"
 
@@ -85,7 +85,7 @@ if ! "$charon" rustc --preset=aeneas --sysroot=default --error-on-warnings \
     --start-from crate::residues::ResidueTower::define --start-from crate::residues::ResidueTower::apply \
     --start-from crate::residues::ResidueTower::operation_counts --start-from crate::word::Word::recognize \
     --start-from crate::word::Word::apply --start-from crate::word::Word::sum \
-    --start-from crate::reduce::Reduction::result_level --opaque ruint \
+    --start-from crate::reduce::Reduction::result_level --start-from crate::binary --opaque ruint \
     --dest-file "$output_dir/field_tower.llbc" \
     -- src/lib.rs --crate-name=field_tower --crate-type=lib --edition=2024 \
     --target "$target" -C overflow-checks=yes --cfg 'feature="residues"' \
@@ -146,6 +146,13 @@ for method in recognize apply sum; do
     require_definition "$model_dir/Funs.lean" "word.Word.$method"
 done
 require_definition "$model_dir/Funs.lean" 'reduce.Reduction.result_level'
+require_definition "$model_dir/Funs.lean" 'binary.Portable.Insts.Field_towerBinaryCarrylessMul.clmul'
+for method in new add_product reduce; do
+    require_definition "$model_dir/Funs.lean" "binary.Gf2.$method"
+done
+for method in width decode encode zero add sub mul; do
+    require_definition "$model_dir/Funs.lean" "binary.Gf2.Insts.Field_towerBaseArrayU64N.$method"
+done
 
 rm -- "$model_dir/TypesExternal_Template.lean" "$model_dir/FunsExternal_Template.lean"
 cp -- "$script_dir/FieldTower/TypesExternal.lean" "$script_dir/FieldTower/FunsExternal.lean" "$model_dir/"

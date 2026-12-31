@@ -1,6 +1,6 @@
 //! Sums of products that are reduced once.
 
-use crate::{Base, FieldOp, Terms, coefficients::Residues, reduce::Operand, word::Word};
+use crate::{Base, CarrylessMul, FieldOp, Gf2, Terms, binary::PRODUCT_LIMBS, coefficients::Residues, reduce::Operand, word::Word};
 use alloc::vec::Vec;
 use core::convert::Infallible;
 use ruint::Uint;
@@ -191,6 +191,30 @@ fn add_product(sum: &mut [u64], a: &[u64], b: &[u64]) {
             }
             carry = 1;
         }
+    }
+}
+
+/// Products over GF(2) are added by XOR, so a sum never overflows.
+impl<const N: usize, C: CarrylessMul> SumBase for Gf2<N, C> {
+    type Sum = [u64; PRODUCT_LIMBS];
+    type Kernel = Infallible;
+
+    fn one(&self) -> [u64; N] {
+        let mut one = [0; N];
+        one[0] = 1;
+        one
+    }
+
+    fn sum_zero(&self) -> [u64; PRODUCT_LIMBS] {
+        [0; PRODUCT_LIMBS]
+    }
+
+    fn sum_add_mul(&self, sum: &mut [u64; PRODUCT_LIMBS], a: &[u64; N], b: &[u64; N]) {
+        self.add_product(sum, a, b);
+    }
+
+    fn sum_reduce(&self, sum: &[u64; PRODUCT_LIMBS]) -> [u64; N] {
+        self.reduce(sum)
     }
 }
 

@@ -321,3 +321,29 @@ const PRICES: [u64; 141] = [
     70_565, 137_123, 663_133, 170_961, 349_835, 647_137, 168_729, 346_487, 1_789_049, 501_281,
     1_055_231, 5_949_481, 1_711_281, 3_632_783, 21_776_777, 6_310_865, 13_428_143,
 ];
+
+/// Elements of a binary field are packed as bits. Level 0 is GF(2), with one byte for each element.
+#[test]
+fn packed_binary_fields_reduce() {
+    // The field of AES. FIPS 197 gives 0x57 * 0x83 = 0xc1.
+    let aes: (&[u8], &[u8]) = (&[2], &[8, 0x1b]);
+    let sum = [[MUL, 1, 2], [ADD, 0, 3]];
+    let product = plan(1, 1, [1, 1, 1], ZERO_SEEDS, &sum);
+    assert_result(script(Some(aes), [&[], &[0x57], &[0x83], &[], &product]), &[0xc1]);
+    let selected = plan(1, 3, [1, 1, 0], ZERO_SEEDS, &sum);
+    assert_result(script(Some(aes), [&[], &[0x57, 0x11, 0x83], &[1, 0, 1], &[], &selected]), &[0x57 ^ 0x83]);
+
+    // Levels 0 and 1 have the same width here, and only the level tells them apart.
+    let lower_seed = plan(1, 1, [0, 1, 0], ZERO_SEEDS, &sum);
+    let (result, _) = run(&script(Some(aes), [&[], &[0x57], &[1], &[], &lower_seed]).drain(), true, u64::MAX);
+    assert!(matches!(result, Err(TxScriptError::InvalidState(reason)) if reason.contains("final gate level")));
+    let not_a_bit = script(Some(aes), [&[], &[0x57, 0x11, 0x83], &[1, 2, 1], &[], &selected]).drain();
+    assert!(run(&not_a_bit, true, u64::MAX).0.is_err());
+
+    // The field of GHASH: x * x^127 = x^7 + x^2 + x + 1.
+    let mut relation = [0; 17];
+    (relation[0], relation[1]) = (128, 0x87);
+    let (mut x, mut high, mut expected) = ([0; 16], [0; 16], [0; 16]);
+    (x[0], high[15], expected[0]) = (2, 0x80, 0x87);
+    assert_result(script(Some((&[2], &relation)), [&[], &x, &high, &[], &product]), &expected);
+}

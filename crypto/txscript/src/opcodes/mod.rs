@@ -322,6 +322,35 @@ variable.
 
 Implementation details in `opcodes/macros.rs`.
 */
+/// Reads a positive element count from the stack.
+fn element_count(value: i64) -> Result<usize, TxScriptError> {
+    usize::try_from(value)
+        .ok()
+        .filter(|count| (1..=MAX_SCRIPT_ELEMENT_SIZE).contains(count))
+        .ok_or_else(|| TxScriptError::InvalidState(format!("element count {value} is out of range")))
+}
+
+const GATHER_CALL_UNITS: u64 = 500;
+const GATHER_UNITS_PER_ELEMENT: u64 = 10;
+
+/// Copies the elements of `src` at the little-endian u16 indices. Index 0xffff gives a zero element.
+pub(crate) fn gather(src: &[u8], indices: &[u8], width: usize) -> Result<Vec<u8>, TxScriptError> {
+    let mut out = Vec::with_capacity(indices.len() / 2 * width);
+    for index in indices.as_chunks::<2>().0 {
+        match u16::from_le_bytes(*index) {
+            u16::MAX => out.resize(out.len() + width, 0),
+            index => {
+                let start = usize::from(index) * width;
+                let element = src.get(start..start + width);
+                out.extend_from_slice(
+                    element.ok_or_else(|| TxScriptError::InvalidState(format!("element index {index} is out of range")))?,
+                );
+            }
+        }
+    }
+    Ok(out)
+}
+
 opcode_list! {
 
     // Data push opcodes.
@@ -1727,7 +1756,26 @@ opcode_list! {
         reduce::execute(vm)
     }
 
-    opcode OpUnknown231<0xe7, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
+    // [src indices width] -> [elements]. Needs no field.
+    opcode OpGather<0xe7, 1>(self, vm) {
+        if !vm.pq_opcodes_enabled {
+            return Err(TxScriptError::InvalidOpcode(format!("{self:?}")));
+        }
+        let [width]: [i64; 1] = vm.dstack.pop_items()?;
+        let [src, indices] = vm.dstack.pop_raw()?;
+        let width = element_count(width)?;
+        if indices.is_empty() || !indices.len().is_multiple_of(2) || !src.len().is_multiple_of(width) {
+            return Err(TxScriptError::InvalidState("operand lengths do not match the gather width".to_string()));
+        }
+        let count = indices.len() / 2;
+        let size = count.saturating_mul(width);
+        if size > MAX_SCRIPT_ELEMENT_SIZE {
+            return Err(TxScriptError::ElementTooBig(size, MAX_SCRIPT_ELEMENT_SIZE));
+        }
+        vm.consume_script_units(ScriptUnits(GATHER_CALL_UNITS + GATHER_UNITS_PER_ELEMENT * count as u64))?;
+        vm.dstack.push(gather(&src, &indices, width)?.into())
+    }
+
     opcode OpUnknown232<0xe8, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpUnknown233<0xe9, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpUnknown234<0xea, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
@@ -1905,7 +1953,7 @@ mod test {
             opcodes::OpMerkleFold::empty().expect("Should accept empty"),
             opcodes::OpFieldDefine::empty().expect("Should accept empty"),
             opcodes::OpFieldReduce::empty().expect("Should accept empty"),
-            opcodes::OpUnknown231::empty().expect("Should accept empty"),
+            opcodes::OpGather::empty().expect("Should accept empty"),
             opcodes::OpUnknown232::empty().expect("Should accept empty"),
             opcodes::OpUnknown233::empty().expect("Should accept empty"),
             opcodes::OpUnknown234::empty().expect("Should accept empty"),

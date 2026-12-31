@@ -4,7 +4,7 @@ use kaspa_consensus_core::{hashing::sighash::SigHashReusedValuesUnsync, mass::Sc
 use kaspa_txscript::{
     TxScriptEngine,
     caches::Cache,
-    opcodes::codes::{OpEqual, OpFieldDefine, OpFieldReduce},
+    opcodes::codes::{OpEqual, OpFieldDefine, OpFieldReduce, OpGather},
     script_builder::ScriptBuilder,
 };
 use kaspa_txscript_errors::TxScriptError;
@@ -321,3 +321,21 @@ const PRICES: [u64; 141] = [
     70_565, 137_123, 663_133, 170_961, 349_835, 647_137, 168_729, 346_487, 1_789_049, 501_281,
     1_055_231, 5_949_481, 1_711_281, 3_632_783, 21_776_777, 6_310_865, 13_428_143,
 ];
+
+#[test]
+fn gather_selects_elements_without_a_field() {
+    let gather = |src: &[u8], indices: &[u16], width: i64, expected: &[u8]| {
+        let mut script = ScriptBuilder::new();
+        script.add_data(src).unwrap().add_data(&indices.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+        script.add_i64(width).unwrap().add_op(OpGather).unwrap().add_data(expected).unwrap().add_op(OpEqual).unwrap();
+        run(&script.drain(), true, u64::MAX).0
+    };
+    assert_eq!(gather(b"aabbcc", &[2, 0, 2, u16::MAX], 2, b"ccaacc\0\0"), Ok(()));
+    assert_eq!(gather(b"abc", &[1], 1, b"b"), Ok(()));
+    assert_eq!(gather(b"", &[u16::MAX], 3, &[0; 3]), Ok(()));
+    for (src, indices, width) in
+        [(&b"aabb"[..], &[2u16][..], 2), (b"aabb", &[], 2), (b"aab", &[0], 2), (b"aabb", &[0], 0), (b"aabb", &[0], -1)]
+    {
+        assert!(matches!(gather(src, indices, width, b""), Err(TxScriptError::InvalidState(_))), "{indices:?} width {width}");
+    }
+}

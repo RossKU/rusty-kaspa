@@ -1343,6 +1343,13 @@
     "FIELD_DEFINE is disabled before PQ activation"
   ],
   [
+    "0 0 1",
+    "GATHER",
+    "",
+    "BAD_OPCODE",
+    "GATHER is disabled before PQ activation"
+  ],
+  [
     "1 2 0 0 0",
     "FIELD_REDUCE",
     "",

@@ -1462,6 +1462,27 @@
     "OpFieldReduce rejects empty seeds that the plan does not ask for"
   ],
   [
+    "0x06 0x616162626363 0x06 0x02000000ffff 2",
+    "GATHER 0x06 0x636361610000 EQUAL",
+    "",
+    "OK",
+    "OpGather copies elements 2 and 0, then a zero element"
+  ],
+  [
+    "0x06 0x616162626363 0x02 0x0300 2",
+    "GATHER",
+    "",
+    "UNKNOWN_ERROR",
+    "OpGather rejects an index past the end"
+  ],
+  [
+    "",
+    "GATHER",
+    "",
+    "INVALID_STACK_OPERATION",
+    "OpGather errors on empty stack"
+  ],
+  [
     "2 0x02 0x0304 0 0 0x0b 0x010002000000000c000001",
     "0x01 0x11 0 FIELD_DEFINE FIELD_REDUCE 9 EQUAL",
     "",
@@ -4896,7 +4917,8 @@
     "1",
     "IF 0xe7 ELSE 1 ENDIF",
     "",
-    "BAD_OPCODE"
+    "INVALID_STACK_OPERATION",
+    "GATHER is enabled after PQ activation"
   ],
   [
     "1",
